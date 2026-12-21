@@ -1,9 +1,19 @@
-use postbox_core::{Account, Chat, ChatKey, Provider};
-use postbox_hub::{Endpoint, HubChat, HubClient, MAX_ROWS};
-use postbox_store::{Store, StoreError};
+mod avatar;
+mod local;
+mod sse;
+
+use avatar::AvatarCache;
+use local::LocalFlags;
+use postbox_core::archive::{ArchiveEntry, archive_baseline};
+use postbox_core::hibernate::{HibernateRule, HibernateTarget};
+use postbox_core::views::compare_combined_inbox;
+use postbox_core::{Account, Chat, ChatKey, Draft, Message, Provider, ViewTab};
+use postbox_hub::{ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubClient, MAX_ROWS};
+use postbox_store::{SearchHit, Store, StoreError};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 uniffi::setup_scaffolding!();
 
@@ -12,6 +22,12 @@ pub const POSTBOX_RS_REV: &str = "40d1025433c0072840e63f885eab7faeb554557f";
 const LIST_LIMIT: usize = 2_000;
 const IN_MEMORY_PATH: &str = ":memory:";
 const LIVE_STATE: &str = "live";
+const HUB_NOT_CONNECTED: &str = "hub is not connected";
+const MIN_POLL_MS: u64 = 1_000;
+const MAX_POLL_MS: u64 = 60_000;
+const MESSAGE_PAGE: usize = 40;
+const MAX_INGEST_CHATS: usize = 8;
+const SEARCH_LIMIT: u32 = 200;
 
 static CRYPTO_PROVIDER: Once = Once::new();
 
@@ -24,6 +40,8 @@ pub enum PostboxFfiError {
     InvalidToken(String),
     #[error("storage error: {0}")]
     StorageError(String),
+    #[error("limit reached: {0}")]
+    LimitReached(String),
     #[error("hub error: {0}")]
     HubError(String),
     #[error("internal error: {0}")]
@@ -46,7 +64,11 @@ impl From<postbox_hub::HubError> for PostboxFfiError {
 
 impl From<StoreError> for PostboxFfiError {
     fn from(err: StoreError) -> Self {
-        Self::StorageError(err.to_string())
+        let text = err.to_string();
+        match err {
+            StoreError::PinLimitReached | StoreError::DraftLimitReached => Self::LimitReached(text),
+            _ => Self::StorageError(text),
+        }
     }
 }
 
@@ -57,6 +79,7 @@ pub struct FfiAccount {
     pub label: String,
     pub state: String,
     pub unread_count: u32,
+    pub hibernated_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -67,28 +90,68 @@ pub struct FfiChat {
     pub title: String,
     pub is_group: bool,
     pub archived: bool,
+    pub archived_forever: bool,
     pub pinned: bool,
     pub unread_count: u32,
     pub last_msg_ts: String,
     pub last_msg_preview: String,
+    pub hibernated_until: Option<i64>,
+    pub hibernated_by_workspace: bool,
 }
 
-impl From<Chat> for FfiChat {
-    fn from(chat: Chat) -> Self {
-        let archived = chat.is_archived();
-        Self {
-            provider: chat.key.provider.as_str().to_owned(),
-            account_id: chat.key.account,
-            chat_id: chat.key.id,
-            title: chat.title,
-            is_group: chat.is_group,
-            archived,
-            pinned: chat.pinned,
-            unread_count: chat.unread_count,
-            last_msg_ts: chat.last_msg_ts,
-            last_msg_preview: chat.last_msg_preview,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiInboxTab {
+    Inbox,
+    Hibernated,
+    Archived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiViewQuery {
+    pub tab: FfiInboxTab,
+    pub provider: Option<String>,
+    pub account_id: Option<String>,
+    pub unread_only: bool,
+    pub now_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRemoteArchive {
+    LocalOnly,
+    Synced,
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAvatarState {
+    Ready { bytes: Vec<u8> },
+    Pending,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMessageHit {
+    pub provider: String,
+    pub account_id: String,
+    pub chat_id: String,
+    pub chat_title: String,
+    pub msg_id: String,
+    pub sender_name: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSearchResult {
+    pub chats: Vec<FfiChat>,
+    pub messages: Vec<FfiMessageHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSyncBatch {
+    pub next_last_event_id: Option<String>,
+    pub reset_required: bool,
+    pub event_count: u32,
+    pub changed_chat_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -107,6 +170,8 @@ struct SyncCounts {
 #[derive(uniffi::Object)]
 pub struct PostboxEngine {
     store: Mutex<Store>,
+    hub: Mutex<Option<HubClient>>,
+    avatars: AvatarCache,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -115,9 +180,16 @@ impl PostboxEngine {
     #[uniffi::constructor]
     pub fn new(db_path: String) -> Result<Arc<Self>, PostboxFfiError> {
         install_crypto_provider();
-        let store = Mutex::new(open_store(&db_path)?);
+        let path = storage_path(&db_path);
+        let store = Mutex::new(open_store(path)?);
+        let avatars = AvatarCache::new(path);
         let runtime = build_runtime()?;
-        Ok(Arc::new(Self { store, runtime }))
+        Ok(Arc::new(Self {
+            store,
+            hub: Mutex::new(None),
+            avatars,
+            runtime,
+        }))
     }
 
     pub fn validate_hub_config(
@@ -135,50 +207,231 @@ impl PostboxEngine {
         token: String,
     ) -> Result<HubProbeSummary, PostboxFfiError> {
         let (endpoint, token) = validate_hub(&url, &token)?;
-        let normalized_url = endpoint.base_url();
-        let hub_chats = self.runtime.block_on(fetch_chats(endpoint, token))?;
-        let counts = self.apply_hub_chats(&hub_chats)?;
-        Ok(HubProbeSummary {
-            normalized_url,
-            account_count: counts.accounts,
-            chat_count: counts.chats,
-        })
+        let client = HubClient::new(endpoint, token)?;
+        *self.lock_hub()? = Some(client.clone());
+        self.sync_summary(&client)
     }
 
-    pub fn list_cached_chats(
+    pub fn resync_after_reset(&self) -> Result<HubProbeSummary, PostboxFfiError> {
+        let client = self.require_hub()?;
+        self.sync_summary(&client)
+    }
+
+    pub fn poll_sse_once(
         &self,
-        include_archived: bool,
-    ) -> Result<Vec<FfiChat>, PostboxFfiError> {
-        let store = self.lock_store()?;
-        let chats = store.list_inbox_chats(include_archived, LIST_LIMIT)?;
-        let visible = visible_chats(chats);
-        Ok(visible.into_iter().map(FfiChat::from).collect())
+        last_event_id: Option<String>,
+        timeout_ms: u64,
+    ) -> Result<FfiSyncBatch, PostboxFfiError> {
+        let cursor = last_event_id.filter(|id| !id.is_empty());
+        if let Some(id) = cursor.as_deref() {
+            postbox_hub::valid_last_event_id(id)?;
+        }
+        let client = self.require_hub()?;
+        let window = Duration::from_millis(timeout_ms.clamp(MIN_POLL_MS, MAX_POLL_MS));
+        let polled = self.block(sse::read_events(&client, cursor.as_deref(), window))?;
+        let batch = sse::into_batch(cursor, polled);
+        if batch.event_count > 0 && !batch.reset_required {
+            self.refresh_from_hub(&client, &batch.changed_chat_ids)?;
+        }
+        Ok(batch)
     }
 
-    pub fn list_cached_accounts(&self) -> Result<Vec<FfiAccount>, PostboxFfiError> {
+    pub fn list_view(&self, query: FfiViewQuery) -> Result<Vec<FfiChat>, PostboxFfiError> {
+        let view = view_tab(query.provider, query.account_id)?;
+        let archived_only = query.tab == FfiInboxTab::Archived;
+        let unread_only = query.unread_only;
         let store = self.lock_store()?;
+        let flags = load_flags(&store, query.now_unix)?;
+        let chats = store.list_chats_filtered(
+            &view,
+            archived_only,
+            archived_only,
+            unread_only,
+            LIST_LIMIT,
+        )?;
+        drop(store);
+        Ok(shape_view(chats, &flags, query.tab))
+    }
+
+    pub fn list_cached_accounts(&self, now_unix: i64) -> Result<Vec<FfiAccount>, PostboxFfiError> {
+        let store = self.lock_store()?;
+        let flags = load_flags(&store, now_unix)?;
         let accounts = store.list_accounts()?;
-        let chats = store.list_inbox_chats(false, LIST_LIMIT)?;
-        Ok(summarize_accounts(accounts, &chats))
+        let mut chats = store.list_inbox_chats(false, LIST_LIMIT)?;
+        drop(store);
+        chats.retain(|chat| flags.hibernation(&chat.key).is_none());
+        Ok(summarize_accounts(accounts, &chats, &flags))
     }
 
-    pub fn archive_chat_local(
+    pub fn archive_chat(
         &self,
         provider: String,
         account_id: String,
         chat_id: String,
         archived: bool,
+    ) -> Result<FfiRemoteArchive, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        self.write_archived(&key, archived, None)?;
+        if key.provider != Provider::Whatsapp {
+            return Ok(FfiRemoteArchive::LocalOnly);
+        }
+        let client = self.lock_hub()?.clone();
+        let Some(client) = client else {
+            return Ok(remote_failed(HUB_NOT_CONNECTED));
+        };
+        match self.block(client.archive(&key.id, archived)) {
+            Ok(ArchiveOutcome::Completed) => {
+                self.write_archived(&key, archived, Some(archived))?;
+                Ok(FfiRemoteArchive::Synced)
+            }
+            Ok(ArchiveOutcome::ManagedLocally) => Ok(FfiRemoteArchive::LocalOnly),
+            Err(err) => Ok(remote_failed(&err.to_string())),
+        }
+    }
+
+    pub fn set_archive_forever(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        forever: bool,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let store = self.lock_store()?;
+        if !forever {
+            store.delete_archive_entry(&key)?;
+            return Ok(());
+        }
+        let mut chat = cached_chat(&store, &key)?;
+        chat.archived_local = true;
+        store.upsert_chat(&chat, unix_now())?;
+        store.upsert_archive_entry(&kept_entry(&chat))?;
+        Ok(())
+    }
+
+    pub fn hibernate_chat(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        wake_at_unix: Option<i64>,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let store = self.lock_store()?;
+        let label = cached_chat(&store, &key)?.title;
+        write_hibernation(&store, HibernateTarget::Chat(key), wake_at_unix, label)
+    }
+
+    pub fn hibernate_workspace(
+        &self,
+        provider: String,
+        account_id: String,
+        wake_at_unix: Option<i64>,
     ) -> Result<(), PostboxFfiError> {
         let provider = parse_provider(&provider)?;
-        let key = ChatKey::new(provider, account_id, chat_id);
         let store = self.lock_store()?;
-        let Some(mut chat) = store.get_chat(&key)? else {
-            let message = format!("chat {} is not cached", key.id);
-            return Err(PostboxFfiError::StorageError(message));
+        let label = account_label_of(&store, provider, &account_id)?;
+        let target = HibernateTarget::Workspace {
+            provider,
+            account: account_id,
         };
-        chat.archived_local = archived;
-        store.upsert_chat(&chat, unix_now())?;
+        write_hibernation(&store, target, wake_at_unix, label)
+    }
+
+    pub fn toggle_pin_chat(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+    ) -> Result<bool, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let mut store = self.lock_store()?;
+        cached_chat(&store, &key)?;
+        if store.is_pinned(&key)? {
+            store.unpin_chat(&key)?;
+            return Ok(false);
+        }
+        store.pin_chat(&key, unix_now())?;
+        Ok(true)
+    }
+
+    pub fn search_local(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> Result<FfiSearchResult, PostboxFfiError> {
+        let limit = usize::try_from(limit.clamp(1, SEARCH_LIMIT)).unwrap_or(1);
+        let terms = search_terms(&query);
+        let store = self.lock_store()?;
+        let flags = load_flags(&store, unix_now())?;
+        let chats = store.list_inbox_chats(true, LIST_LIMIT)?;
+        let hits = store.search_messages_fts(&query, limit)?;
+        drop(store);
+        Ok(search_result(chats, hits, &terms, &flags, limit))
+    }
+
+    pub fn save_draft(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        text: String,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let store = self.lock_store()?;
+        if text.is_empty() {
+            store.delete_draft(&key)?;
+            return Ok(());
+        }
+        let draft = Draft {
+            chat: key,
+            text_body: text,
+            reply_to_id: None,
+            staged_image_path: None,
+            updated_at: unix_now(),
+        };
+        store.save_draft(&draft)?;
         Ok(())
+    }
+
+    pub fn load_draft(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+    ) -> Result<String, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let draft = self.lock_store()?.load_draft(&key)?;
+        Ok(draft.map(|draft| draft.text_body).unwrap_or_default())
+    }
+
+    pub fn get_cached_avatar(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+    ) -> Result<Option<Vec<u8>>, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        self.avatars.read(&key).map_err(io_error)
+    }
+
+    pub fn fetch_avatar_nonblocking(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+    ) -> Result<FfiAvatarState, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let client = self.require_hub()?;
+        let state = self.block(client.fetch_avatar_state(&key.id))?;
+        match state {
+            AvatarFetchState::Ready(bytes) => {
+                self.avatars.write(&key, &bytes).map_err(io_error)?;
+                Ok(FfiAvatarState::Ready { bytes })
+            }
+            AvatarFetchState::Pending => Ok(FfiAvatarState::Pending),
+            AvatarFetchState::Missing => Ok(FfiAvatarState::Missing),
+        }
     }
 
     pub fn core_version(&self) -> String {
@@ -190,6 +443,57 @@ impl PostboxEngine {
 impl PostboxEngine {
     fn lock_store(&self) -> Result<MutexGuard<'_, Store>, PostboxFfiError> {
         self.store.lock().map_err(poison_error)
+    }
+
+    fn lock_hub(&self) -> Result<MutexGuard<'_, Option<HubClient>>, PostboxFfiError> {
+        self.hub.lock().map_err(poison_error)
+    }
+
+    fn require_hub(&self) -> Result<HubClient, PostboxFfiError> {
+        let client = self.lock_hub()?.clone();
+        client.ok_or_else(hub_missing)
+    }
+
+    fn block<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    fn sync_summary(&self, client: &HubClient) -> Result<HubProbeSummary, PostboxFfiError> {
+        let counts = self.refresh_from_hub(client, &[])?;
+        Ok(HubProbeSummary {
+            normalized_url: client.endpoint().base_url(),
+            account_count: counts.accounts,
+            chat_count: counts.chats,
+        })
+    }
+
+    fn refresh_from_hub(
+        &self,
+        client: &HubClient,
+        changed: &[String],
+    ) -> Result<SyncCounts, PostboxFfiError> {
+        let hub_chats = self.block(client.fetch_archived_and_inbox_chats(MAX_ROWS))?;
+        let counts = self.apply_hub_chats(&hub_chats)?;
+        self.ingest_messages(client, &hub_chats, changed);
+        Ok(counts)
+    }
+
+    fn ingest_messages(&self, client: &HubClient, hub_chats: &[HubChat], changed: &[String]) {
+        let touched = hub_chats.iter().filter(|c| changed.contains(&c.jid));
+        for hub_chat in touched.take(MAX_INGEST_CHATS) {
+            let page = client.fetch_messages(&hub_chat.jid, MESSAGE_PAGE, None);
+            let Ok(fetched) = self.block(page) else {
+                continue;
+            };
+            let key = hub_chat.chat_key();
+            let messages: Vec<Message> = fetched
+                .iter()
+                .map(|message| message.to_core_message(&key, hub_chat.is_group))
+                .collect();
+            if let Ok(mut store) = self.lock_store() {
+                let _ = store.upsert_messages_batch(&messages);
+            }
+        }
     }
 
     fn apply_hub_chats(&self, hub_chats: &[HubChat]) -> Result<SyncCounts, PostboxFfiError> {
@@ -214,12 +518,23 @@ impl PostboxEngine {
             chats: saturating_u32(chats.len()),
         })
     }
-}
 
-async fn fetch_chats(endpoint: Endpoint, token: String) -> Result<Vec<HubChat>, PostboxFfiError> {
-    let client = HubClient::new(endpoint, token)?;
-    let chats = client.fetch_archived_and_inbox_chats(MAX_ROWS).await?;
-    Ok(chats)
+    fn write_archived(
+        &self,
+        key: &ChatKey,
+        archived: bool,
+        remote: Option<bool>,
+    ) -> Result<(), PostboxFfiError> {
+        let store = self.lock_store()?;
+        let mut chat = cached_chat(&store, key)?;
+        chat.archived_local = archived;
+        chat.archived_remote = remote.unwrap_or(chat.archived_remote && archived);
+        store.upsert_chat(&chat, unix_now())?;
+        if !archived {
+            store.delete_archive_entry(key)?;
+        }
+        Ok(())
+    }
 }
 
 #[allow(deprecated)]
@@ -230,12 +545,17 @@ fn install_crypto_provider() {
     });
 }
 
-fn open_store(db_path: &str) -> Result<Store, PostboxFfiError> {
+fn storage_path(db_path: &str) -> Option<&str> {
     let path = db_path.trim();
-    if path.is_empty() || path == IN_MEMORY_PATH {
-        return Store::open_in_memory().map_err(PostboxFfiError::from);
+    let in_memory = path.is_empty() || path == IN_MEMORY_PATH;
+    (!in_memory).then_some(path)
+}
+
+fn open_store(path: Option<&str>) -> Result<Store, PostboxFfiError> {
+    match path {
+        Some(path) => Store::open(path).map_err(PostboxFfiError::from),
+        None => Store::open_in_memory().map_err(PostboxFfiError::from),
     }
-    Store::open(path).map_err(PostboxFfiError::from)
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, PostboxFfiError> {
@@ -259,16 +579,152 @@ fn parse_provider(raw: &str) -> Result<Provider, PostboxFfiError> {
     }
 }
 
+fn chat_key(provider: &str, account: String, chat: String) -> Result<ChatKey, PostboxFfiError> {
+    let provider = parse_provider(provider)?;
+    Ok(ChatKey::new(provider, account, chat))
+}
+
+fn view_tab(provider: Option<String>, account: Option<String>) -> Result<ViewTab, PostboxFfiError> {
+    match (provider, account) {
+        (None, None) => Ok(ViewTab::CombinedInbox),
+        (Some(provider), Some(account)) => {
+            let provider = parse_provider(&provider)?;
+            let label = String::new();
+            Ok(ViewTab::Account {
+                provider,
+                account,
+                label,
+            })
+        }
+        _ => Err(internal("a view needs both provider and account")),
+    }
+}
+
+fn cached_chat(store: &Store, key: &ChatKey) -> Result<Chat, PostboxFfiError> {
+    match store.get_chat(key)? {
+        Some(chat) => Ok(chat),
+        None => Err(not_cached("chat", &key.id)),
+    }
+}
+
+fn account_label_of(
+    store: &Store,
+    provider: Provider,
+    account_id: &str,
+) -> Result<String, PostboxFfiError> {
+    let accounts = store.list_accounts()?;
+    let mut candidates = accounts.into_iter();
+    let found = candidates.find(|account| is_account(account, provider, account_id));
+    match found {
+        Some(account) => Ok(account.label),
+        None => Err(not_cached("account", account_id)),
+    }
+}
+
+fn is_account(account: &Account, provider: Provider, account_id: &str) -> bool {
+    account.provider == provider && account.account_id == account_id
+}
+
+fn load_flags(store: &Store, now_unix: i64) -> Result<LocalFlags, PostboxFfiError> {
+    let archive = store.load_archive_table()?;
+    let hibernations = store.list_active_hibernations(now_unix)?;
+    Ok(LocalFlags {
+        archive,
+        hibernations,
+    })
+}
+
+fn write_hibernation(
+    store: &Store,
+    target: HibernateTarget,
+    wake_at_unix: Option<i64>,
+    label: String,
+) -> Result<(), PostboxFfiError> {
+    let now = unix_now();
+    store.prune_expired_hibernations(now)?;
+    let Some(wake_at_unix) = wake_at_unix.filter(|wake| *wake > now) else {
+        store.delete_hibernation(&target)?;
+        return Ok(());
+    };
+    let rule = HibernateRule {
+        target,
+        wake_at_unix,
+        created_at_unix: now,
+        label,
+    };
+    store.upsert_hibernation(&rule)?;
+    Ok(())
+}
+
+fn kept_entry(chat: &Chat) -> ArchiveEntry {
+    let baseline_ts = archive_baseline(&chat.last_msg_ts, unix_now());
+    ArchiveEntry {
+        key: chat.key.clone(),
+        baseline_ts,
+        keep: true,
+        checked_unix: 0,
+        returned: false,
+        phone: false,
+        held: false,
+        held_ts: String::new(),
+    }
+}
+
 pub fn visible_in_v1(provider: Provider) -> bool {
     provider != Provider::Sms
 }
 
-fn visible_chats(chats: Vec<Chat>) -> Vec<Chat> {
-    let visible = |chat: &Chat| visible_in_v1(chat.key.provider);
-    chats.into_iter().filter(visible).collect()
+fn ffi_chat(chat: Chat, flags: &LocalFlags) -> FfiChat {
+    let archived = chat.is_archived();
+    let archived_forever = flags.is_forever(&chat.key);
+    let hibernation = flags.hibernation(&chat.key);
+    FfiChat {
+        provider: chat.key.provider.as_str().to_owned(),
+        account_id: chat.key.account,
+        chat_id: chat.key.id,
+        title: chat.title,
+        is_group: chat.is_group,
+        archived,
+        archived_forever,
+        pinned: chat.pinned,
+        unread_count: chat.unread_count,
+        last_msg_ts: chat.last_msg_ts,
+        last_msg_preview: chat.last_msg_preview,
+        hibernated_until: hibernation.map(|found| found.wake_at_unix),
+        hibernated_by_workspace: hibernation.is_some_and(|found| found.workspace),
+    }
 }
 
-fn summarize_accounts(accounts: Vec<Account>, chats: &[Chat]) -> Vec<FfiAccount> {
+fn shape_view(chats: Vec<Chat>, flags: &LocalFlags, tab: FfiInboxTab) -> Vec<FfiChat> {
+    let mut out = Vec::with_capacity(chats.len());
+    for chat in chats {
+        if !visible_in_v1(chat.key.provider) {
+            continue;
+        }
+        let shaped = ffi_chat(chat, flags);
+        if in_tab(&shaped, tab) {
+            out.push(shaped);
+        }
+    }
+    if tab == FfiInboxTab::Hibernated {
+        out.sort_by_key(|chat| chat.hibernated_until);
+    }
+    out
+}
+
+fn in_tab(chat: &FfiChat, tab: FfiInboxTab) -> bool {
+    match tab {
+        FfiInboxTab::Inbox => chat.hibernated_until.is_none(),
+        FfiInboxTab::Hibernated => chat.hibernated_until.is_some(),
+        FfiInboxTab::Archived => true,
+    }
+}
+
+fn summarize_accounts(
+    accounts: Vec<Account>,
+    chats: &[Chat],
+    flags: &LocalFlags,
+) -> Vec<FfiAccount> {
     let mut unread: BTreeMap<(Provider, &str), u32> = BTreeMap::new();
     for chat in chats {
         let key = (chat.key.provider, chat.key.account.as_str());
@@ -282,15 +738,78 @@ fn summarize_accounts(accounts: Vec<Account>, chats: &[Chat]) -> Vec<FfiAccount>
         }
         let key = (account.provider, account.account_id.as_str());
         let unread_count = unread.get(&key).copied().unwrap_or(0);
+        let hibernated_until = flags.workspace_wake(account.provider, &account.account_id);
         out.push(FfiAccount {
             provider: account.provider.as_str().to_owned(),
             account_id: account.account_id,
             label: account.label,
             state: account.state,
             unread_count,
+            hibernated_until,
         });
     }
     out
+}
+
+fn search_terms(query: &str) -> Vec<String> {
+    let lowered = query.to_lowercase();
+    let mut terms = Vec::new();
+    for word in lowered.split(|ch: char| !ch.is_alphanumeric()) {
+        if !word.is_empty() {
+            terms.push(word.to_owned());
+        }
+    }
+    terms
+}
+
+fn matches_terms(chat: &Chat, terms: &[String]) -> bool {
+    let text = format!("{} {}", chat.title, chat.last_msg_preview);
+    let haystack = text.to_lowercase();
+    !terms.is_empty() && terms.iter().all(|term| haystack.contains(term.as_str()))
+}
+
+fn search_result(
+    mut chats: Vec<Chat>,
+    hits: Vec<SearchHit>,
+    terms: &[String],
+    flags: &LocalFlags,
+    limit: usize,
+) -> FfiSearchResult {
+    chats.retain(|chat| visible_in_v1(chat.key.provider));
+    chats.sort_by(compare_combined_inbox);
+    let mut titles = BTreeMap::new();
+    for chat in &chats {
+        titles.insert(chat.key.clone(), chat.title.clone());
+    }
+    let mut messages = Vec::new();
+    for hit in hits {
+        if let Some(found) = message_hit(hit, &titles) {
+            messages.push(found);
+        }
+    }
+    let mut found = Vec::new();
+    for chat in chats {
+        if found.len() < limit && matches_terms(&chat, terms) {
+            found.push(ffi_chat(chat, flags));
+        }
+    }
+    FfiSearchResult {
+        chats: found,
+        messages,
+    }
+}
+
+fn message_hit(hit: SearchHit, titles: &BTreeMap<ChatKey, String>) -> Option<FfiMessageHit> {
+    let chat_title = titles.get(&hit.chat)?.clone();
+    Some(FfiMessageHit {
+        provider: hit.chat.provider.as_str().to_owned(),
+        account_id: hit.chat.account,
+        chat_id: hit.chat.id,
+        chat_title,
+        msg_id: hit.msg_id,
+        sender_name: hit.sender_name,
+        snippet: hit.snippet,
+    })
 }
 
 fn account_for(hub_chat: &HubChat, sort_order: i32) -> Account {
@@ -323,12 +842,30 @@ pub fn provider_display_name(provider: Provider) -> &'static str {
     }
 }
 
+fn remote_failed(reason: &str) -> FfiRemoteArchive {
+    FfiRemoteArchive::Failed {
+        reason: reason.to_owned(),
+    }
+}
+
+fn hub_missing() -> PostboxFfiError {
+    PostboxFfiError::HubError(HUB_NOT_CONNECTED.to_owned())
+}
+
+fn not_cached(what: &str, id: &str) -> PostboxFfiError {
+    PostboxFfiError::StorageError(format!("{what} {id} is not cached"))
+}
+
 fn poison_error<T>(_: PoisonError<T>) -> PostboxFfiError {
-    internal("store lock poisoned")
+    internal("engine lock poisoned")
 }
 
 fn runtime_error(err: std::io::Error) -> PostboxFfiError {
     internal(&err.to_string())
+}
+
+fn io_error(err: std::io::Error) -> PostboxFfiError {
+    PostboxFfiError::StorageError(err.to_string())
 }
 
 fn internal(message: &str) -> PostboxFfiError {
@@ -345,12 +882,32 @@ fn unix_now() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use postbox_core::ReadStatus;
+    use postbox_hub::SseEvent;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    const BIZ: &str = "b:491@s.whatsapp.net";
+    const SLACK: &str = "slack:T001:C1";
+    const TELEGRAM: &str = "telegram:77";
+    const SIGNAL: &str = "signal:+10000000000";
+    const TOKEN: &str = "test-token";
+
+    type Requests = Arc<Mutex<Vec<String>>>;
 
     fn engine() -> Arc<PostboxEngine> {
         PostboxEngine::new(IN_MEMORY_PATH.to_owned()).expect("in-memory engine")
+    }
+
+    fn synced() -> Arc<PostboxEngine> {
+        let engine = engine();
+        engine.apply_hub_chats(&fixture()).unwrap();
+        engine
     }
 
     fn hub_chat(provider: Provider, account: &str, jid: &str, unread: u32) -> HubChat {
@@ -375,21 +932,54 @@ mod tests {
     }
 
     fn fixture() -> Vec<HubChat> {
-        let mut slack = hub_chat(Provider::Slack, "T001", "slack:T001:C1", 3);
+        let mut slack = hub_chat(Provider::Slack, "T001", SLACK, 3);
         slack.team_name = "Acme".to_owned();
         slack.is_group = true;
         vec![
-            hub_chat(Provider::Whatsapp, "biz", "b:491@s.whatsapp.net", 2),
+            hub_chat(Provider::Whatsapp, "biz", BIZ, 2),
             hub_chat(Provider::Whatsapp, "personal", "p:492@s.whatsapp.net", 0),
             slack,
-            hub_chat(Provider::Telegram, "telegram", "telegram:77", 1),
-            hub_chat(Provider::Signal, "signal", "signal:+10000000000", 0),
+            hub_chat(Provider::Telegram, "telegram", TELEGRAM, 1),
+            hub_chat(Provider::Signal, "signal", SIGNAL, 0),
             hub_chat(Provider::Sms, "sms", "sms:+10000000001", 5),
         ]
     }
 
-    fn chat_ids(chats: &[FfiChat]) -> Vec<&str> {
+    fn query(tab: FfiInboxTab, now_unix: i64) -> FfiViewQuery {
+        FfiViewQuery {
+            tab,
+            provider: None,
+            account_id: None,
+            unread_only: false,
+            now_unix,
+        }
+    }
+
+    fn account_query(provider: &str, account: &str) -> FfiViewQuery {
+        let mut scoped = query(FfiInboxTab::Inbox, unix_now());
+        scoped.provider = Some(provider.to_owned());
+        scoped.account_id = Some(account.to_owned());
+        scoped
+    }
+
+    fn list_at(engine: &PostboxEngine, tab: FfiInboxTab, now_unix: i64) -> Vec<FfiChat> {
+        engine.list_view(query(tab, now_unix)).unwrap()
+    }
+
+    fn list(engine: &PostboxEngine, tab: FfiInboxTab) -> Vec<FfiChat> {
+        list_at(engine, tab, unix_now())
+    }
+
+    fn inbox(engine: &PostboxEngine) -> Vec<FfiChat> {
+        list(engine, FfiInboxTab::Inbox)
+    }
+
+    fn ids(chats: &[FfiChat]) -> Vec<&str> {
         chats.iter().map(|chat| chat.chat_id.as_str()).collect()
+    }
+
+    fn find<'a>(chats: &'a [FfiChat], id: &str) -> &'a FfiChat {
+        chats.iter().find(|chat| chat.chat_id == id).unwrap()
     }
 
     fn archive(
@@ -398,26 +988,175 @@ mod tests {
         account: &str,
         jid: &str,
         archived: bool,
+    ) -> Result<FfiRemoteArchive, PostboxFfiError> {
+        let (provider, account) = (provider.to_owned(), account.to_owned());
+        engine.archive_chat(provider, account, jid.to_owned(), archived)
+    }
+
+    fn forever(engine: &PostboxEngine, provider: &str, account: &str, jid: &str, on: bool) {
+        let (provider, account) = (provider.to_owned(), account.to_owned());
+        let result = engine.set_archive_forever(provider, account, jid.to_owned(), on);
+        result.unwrap();
+    }
+
+    fn hibernate(
+        engine: &PostboxEngine,
+        provider: &str,
+        account: &str,
+        jid: &str,
+        wake_at_unix: Option<i64>,
     ) -> Result<(), PostboxFfiError> {
         let (provider, account) = (provider.to_owned(), account.to_owned());
-        engine.archive_chat_local(provider, account, jid.to_owned(), archived)
+        engine.hibernate_chat(provider, account, jid.to_owned(), wake_at_unix)
+    }
+
+    fn pin(engine: &PostboxEngine, provider: &str, account: &str, jid: &str) -> bool {
+        let (provider, account) = (provider.to_owned(), account.to_owned());
+        let pinned = engine.toggle_pin_chat(provider, account, jid.to_owned());
+        pinned.unwrap()
+    }
+
+    fn pin_result(engine: &PostboxEngine, jid: &str) -> Result<bool, PostboxFfiError> {
+        let (provider, account) = ("telegram".to_owned(), "telegram".to_owned());
+        engine.toggle_pin_chat(provider, account, jid.to_owned())
+    }
+
+    fn save_draft(engine: &PostboxEngine, jid: &str, text: &str) {
+        let (provider, account) = ("telegram".to_owned(), "telegram".to_owned());
+        let result = engine.save_draft(provider, account, jid.to_owned(), text.to_owned());
+        result.unwrap();
+    }
+
+    fn load_draft(engine: &PostboxEngine, jid: &str) -> String {
+        let (provider, account) = ("telegram".to_owned(), "telegram".to_owned());
+        let draft = engine.load_draft(provider, account, jid.to_owned());
+        draft.unwrap()
+    }
+
+    fn cached_avatar(engine: &PostboxEngine, jid: &str) -> Option<Vec<u8>> {
+        let (provider, account) = ("whatsapp".to_owned(), "biz".to_owned());
+        let cached = engine.get_cached_avatar(provider, account, jid.to_owned());
+        cached.unwrap()
+    }
+
+    fn fetch_avatar(engine: &PostboxEngine, jid: &str) -> FfiAvatarState {
+        let (provider, account) = ("whatsapp".to_owned(), "biz".to_owned());
+        let state = engine.fetch_avatar_nonblocking(provider, account, jid.to_owned());
+        state.unwrap()
+    }
+
+    fn message(key: &ChatKey, id: &str, body: &str) -> Message {
+        Message {
+            chat: key.clone(),
+            msg_id: id.to_owned(),
+            sender_id: "u1".to_owned(),
+            sender_name: "Alex".to_owned(),
+            from_me: false,
+            ts: "2026-12-01T10:00:00Z".to_owned(),
+            body: body.to_owned(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: Vec::new(),
+            read_status: ReadStatus::None,
+            deleted: false,
+        }
+    }
+
+    fn event(id: u64, kind: &str, chat: &str) -> SseEvent {
+        SseEvent {
+            id,
+            account: String::new(),
+            chat: chat.to_owned(),
+            ts: String::new(),
+            kind: kind.to_owned(),
+        }
+    }
+
+    fn polled(events: Vec<SseEvent>, last: Option<&str>) -> sse::Polled {
+        let last_event_id = last.map(str::to_owned);
+        sse::Polled {
+            events,
+            last_event_id,
+        }
+    }
+
+    fn http(status: &str, kind: &str, body: &str) -> String {
+        let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n");
+        let length = format!("Content-Length: {}\r\n", body.len());
+        format!("{head}{length}Connection: close\r\n\r\n{body}")
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn respond(routes: &[(&str, String)], head: &str) -> String {
+        let route = routes.iter().find(|(path, _)| head.contains(path));
+        let fallback = || http("404 Not Found", "text/plain", "");
+        route.map_or_else(fallback, |(_, response)| response.clone())
+    }
+
+    fn serve(routes: Vec<(&'static str, String)>) -> (String, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Requests = Arc::default();
+        let log = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = read_head(&mut stream);
+                let response = respond(&routes, &head);
+                log.lock().unwrap().push(head);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, requests)
+    }
+
+    fn empty_chats() -> (&'static str, String) {
+        ("GET /v1/wazig/chats", http("200 OK", "application/json", "[]"))
+    }
+
+    fn connected(routes: Vec<(&'static str, String)>) -> (Arc<PostboxEngine>, Requests) {
+        let (url, requests) = serve(routes);
+        let engine = engine();
+        let summary = engine.connect_and_sync_chats(url, TOKEN.to_owned());
+        assert_eq!(summary.unwrap().chat_count, 0);
+        (engine, requests)
+    }
+
+    fn requested(requests: &Requests, path: &str) -> Vec<String> {
+        let seen = requests.lock().unwrap();
+        let matching = seen.iter().filter(|head| head.contains(path));
+        matching.cloned().collect()
     }
 
     #[test]
     fn validates_https_and_normalizes_the_hub_url() {
         let engine = engine();
         let url = " https://hub.example.invalid/ ".to_owned();
-        let normalized = engine.validate_hub_config(url, "test-token".to_owned());
+        let normalized = engine.validate_hub_config(url, TOKEN.to_owned());
         assert_eq!(normalized.unwrap(), "https://hub.example.invalid");
         let custom = "https://hub.example.invalid:8443".to_owned();
-        let normalized = engine.validate_hub_config(custom, "test-token".to_owned());
+        let normalized = engine.validate_hub_config(custom, TOKEN.to_owned());
         assert_eq!(normalized.unwrap(), "https://hub.example.invalid:8443");
     }
 
     #[test]
     fn rejects_plain_http_except_explicit_loopback() {
         let engine = engine();
-        let token = || "test-token".to_owned();
+        let token = || TOKEN.to_owned();
         let remote = engine.validate_hub_config("http://hub.example.invalid".into(), token());
         assert!(matches!(remote, Err(PostboxFfiError::InvalidUrl(_))));
         let loopback = engine.validate_hub_config("http://127.0.0.1:9000".into(), token());
@@ -448,61 +1187,387 @@ mod tests {
         let counts = engine.apply_hub_chats(&fixture()).unwrap();
         assert_eq!(counts.chats, 6);
         assert_eq!(counts.accounts, 6);
-        let chats = engine.list_cached_chats(false).unwrap();
+        let chats = inbox(&engine);
         assert_eq!(chats.len(), 5);
-        let slack = chats.iter().find(|c| c.provider == "slack").unwrap();
+        let slack = find(&chats, SLACK);
         assert_eq!(slack.title, "Chat slack:T001:C1");
         assert!(slack.is_group);
         assert_eq!(slack.unread_count, 3);
-        let accounts = engine.list_cached_accounts().unwrap();
+        assert_eq!(slack.hibernated_until, None);
+        let accounts = engine.list_cached_accounts(unix_now()).unwrap();
         let labels: Vec<&str> = accounts.iter().map(|a| a.label.as_str()).collect();
         assert!(labels.contains(&"Acme"));
         assert!(labels.contains(&"WhatsApp biz"));
         let biz = accounts.iter().find(|a| a.account_id == "biz").unwrap();
         assert_eq!(biz.unread_count, 2);
         assert_eq!(biz.state, "live");
+        assert_eq!(biz.hibernated_until, None);
     }
 
     #[test]
-    fn file_backed_store_survives_reopen() {
+    fn file_backed_store_keeps_chats_drafts_and_avatars_across_reopen() {
         let name = format!("postbox-ffi-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("postbox.db").to_string_lossy().into_owned();
         let first = PostboxEngine::new(path.clone()).unwrap();
         first.apply_hub_chats(&fixture()).unwrap();
+        save_draft(&first, TELEGRAM, "see you at 9");
+        let key = ChatKey::new(Provider::Whatsapp, "biz", BIZ);
+        first.avatars.write(&key, b"jpeg").unwrap();
         drop(first);
         let reopened = PostboxEngine::new(path).unwrap();
-        assert_eq!(reopened.list_cached_chats(true).unwrap().len(), 5);
+        assert_eq!(inbox(&reopened).len(), 5);
+        assert_eq!(load_draft(&reopened, TELEGRAM), "see you at 9");
+        assert_eq!(cached_avatar(&reopened, BIZ), Some(b"jpeg".to_vec()));
+        assert_eq!(cached_avatar(&reopened, "b:000@s.whatsapp.net"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn archive_local_toggle_hides_and_restores_a_chat() {
-        let engine = engine();
-        engine.apply_hub_chats(&fixture()).unwrap();
-        archive(&engine, "telegram", "telegram", "telegram:77", true).unwrap();
-        let inbox = engine.list_cached_chats(false).unwrap();
-        assert!(!chat_ids(&inbox).contains(&"telegram:77"));
-        let all = engine.list_cached_chats(true).unwrap();
-        let archived = all.iter().find(|c| c.chat_id == "telegram:77").unwrap();
-        assert!(archived.archived);
-        archive(&engine, "telegram", "telegram", "telegram:77", false).unwrap();
-        let inbox = engine.list_cached_chats(false).unwrap();
-        assert!(chat_ids(&inbox).contains(&"telegram:77"));
+    fn archive_toggle_hides_and_restores_a_chat() {
+        let engine = synced();
+        let outcome = archive(&engine, "telegram", "telegram", TELEGRAM, true).unwrap();
+        assert_eq!(outcome, FfiRemoteArchive::LocalOnly);
+        assert!(!ids(&inbox(&engine)).contains(&TELEGRAM));
+        let archived = list(&engine, FfiInboxTab::Archived);
+        assert_eq!(ids(&archived), [TELEGRAM]);
+        assert!(archived[0].archived);
+        assert!(!archived[0].archived_forever);
+        archive(&engine, "telegram", "telegram", TELEGRAM, false).unwrap();
+        assert!(ids(&inbox(&engine)).contains(&TELEGRAM));
+        assert!(list(&engine, FfiInboxTab::Archived).is_empty());
     }
 
     #[test]
-    fn hub_resync_preserves_local_archive_flag() {
-        let engine = engine();
-        engine.apply_hub_chats(&fixture()).unwrap();
-        archive(&engine, "whatsapp", "biz", "b:491@s.whatsapp.net", true).unwrap();
-        engine.apply_hub_chats(&fixture()).unwrap();
-        let inbox = engine.list_cached_chats(false).unwrap();
-        assert!(!chat_ids(&inbox).contains(&"b:491@s.whatsapp.net"));
-        let accounts = engine.list_cached_accounts().unwrap();
+    fn whatsapp_archive_stays_local_when_the_hub_is_not_connected() {
+        let engine = synced();
+        let outcome = archive(&engine, "whatsapp", "biz", BIZ, true).unwrap();
+        assert!(matches!(outcome, FfiRemoteArchive::Failed { .. }));
+        assert!(!ids(&inbox(&engine)).contains(&BIZ));
+    }
+
+    #[test]
+    fn hub_resync_preserves_archive_forever_pins_and_hibernation() {
+        let engine = synced();
+        let wake = unix_now() + 3_600;
+        archive(&engine, "whatsapp", "biz", BIZ, true).unwrap();
+        forever(&engine, "whatsapp", "biz", BIZ, true);
+        archive(&engine, "telegram", "telegram", TELEGRAM, true).unwrap();
+        assert!(pin(&engine, "slack", "T001", SLACK));
+        hibernate(&engine, "signal", "signal", SIGNAL, Some(wake)).unwrap();
+        let mut newer = fixture();
+        for chat in &mut newer {
+            chat.last_message_ts = "2026-12-02T10:00:00Z".to_owned();
+            chat.unread_count += 1;
+        }
+        engine.apply_hub_chats(&newer).unwrap();
+        let archived = list(&engine, FfiInboxTab::Archived);
+        assert!(find(&archived, BIZ).archived_forever);
+        assert!(!find(&archived, TELEGRAM).archived_forever);
+        let live = inbox(&engine);
+        assert!(find(&live, SLACK).pinned);
+        assert!(!ids(&live).contains(&SIGNAL));
+        let hibernated = list(&engine, FfiInboxTab::Hibernated);
+        assert_eq!(ids(&hibernated), [SIGNAL]);
+        assert_eq!(hibernated[0].hibernated_until, Some(wake));
+        let accounts = engine.list_cached_accounts(unix_now()).unwrap();
         let biz = accounts.iter().find(|a| a.account_id == "biz").unwrap();
         assert_eq!(biz.unread_count, 0);
+    }
+
+    #[test]
+    fn unarchive_clears_archive_forever() {
+        let engine = synced();
+        forever(&engine, "telegram", "telegram", TELEGRAM, true);
+        let archived = list(&engine, FfiInboxTab::Archived);
+        assert!(find(&archived, TELEGRAM).archived_forever);
+        archive(&engine, "telegram", "telegram", TELEGRAM, false).unwrap();
+        assert!(ids(&inbox(&engine)).contains(&TELEGRAM));
+        archive(&engine, "telegram", "telegram", TELEGRAM, true).unwrap();
+        let archived = list(&engine, FfiInboxTab::Archived);
+        assert!(!find(&archived, TELEGRAM).archived_forever);
+        forever(&engine, "telegram", "telegram", TELEGRAM, true);
+        forever(&engine, "telegram", "telegram", TELEGRAM, false);
+        let archived = list(&engine, FfiInboxTab::Archived);
+        assert!(find(&archived, TELEGRAM).archived);
+        assert!(!find(&archived, TELEGRAM).archived_forever);
+    }
+
+    #[test]
+    fn hibernated_chat_wakes_by_itself_at_its_wake_time() {
+        let engine = synced();
+        let now = unix_now();
+        hibernate(&engine, "telegram", "telegram", TELEGRAM, Some(now + 3_600)).unwrap();
+        let inbox_now = list_at(&engine, FfiInboxTab::Inbox, now);
+        assert!(!ids(&inbox_now).contains(&TELEGRAM));
+        let sleeping = list_at(&engine, FfiInboxTab::Hibernated, now);
+        assert_eq!(ids(&sleeping), [TELEGRAM]);
+        assert_eq!(sleeping[0].hibernated_until, Some(now + 3_600));
+        assert!(!sleeping[0].hibernated_by_workspace);
+        let later = now + 3_601;
+        let inbox_later = list_at(&engine, FfiInboxTab::Inbox, later);
+        assert!(ids(&inbox_later).contains(&TELEGRAM));
+        assert!(list_at(&engine, FfiInboxTab::Hibernated, later).is_empty());
+    }
+
+    #[test]
+    fn wake_now_and_past_wake_times_clear_a_hibernation() {
+        let engine = synced();
+        let now = unix_now();
+        hibernate(&engine, "telegram", "telegram", TELEGRAM, Some(now + 3_600)).unwrap();
+        hibernate(&engine, "telegram", "telegram", TELEGRAM, None).unwrap();
+        assert!(ids(&inbox(&engine)).contains(&TELEGRAM));
+        hibernate(&engine, "telegram", "telegram", TELEGRAM, Some(now - 10)).unwrap();
+        assert!(ids(&inbox(&engine)).contains(&TELEGRAM));
+        assert!(list(&engine, FfiInboxTab::Hibernated).is_empty());
+        let missing = hibernate(&engine, "telegram", "telegram", "telegram:0", None);
+        assert!(matches!(missing, Err(PostboxFfiError::StorageError(_))));
+    }
+
+    #[test]
+    fn workspace_hibernation_hides_every_chat_and_unread_of_that_account() {
+        let engine = engine();
+        let mut chats = fixture();
+        let second = hub_chat(Provider::Whatsapp, "biz", "b:493@s.whatsapp.net", 4);
+        chats.push(second);
+        engine.apply_hub_chats(&chats).unwrap();
+        let now = unix_now();
+        let wake = now + 7_200;
+        let (provider, account) = ("whatsapp".to_owned(), "biz".to_owned());
+        let slept = engine.hibernate_workspace(provider, account, Some(wake));
+        slept.unwrap();
+        let inbox_now = list_at(&engine, FfiInboxTab::Inbox, now);
+        assert!(inbox_now.iter().all(|chat| chat.account_id != "biz"));
+        let sleeping = list_at(&engine, FfiInboxTab::Hibernated, now);
+        assert_eq!(sleeping.len(), 2);
+        assert!(sleeping.iter().all(|chat| chat.hibernated_by_workspace));
+        let until: Vec<Option<i64>> = sleeping.iter().map(|c| c.hibernated_until).collect();
+        assert_eq!(until, [Some(wake), Some(wake)]);
+        let accounts = engine.list_cached_accounts(now).unwrap();
+        let biz = accounts.iter().find(|a| a.account_id == "biz").unwrap();
+        assert_eq!(biz.hibernated_until, Some(wake));
+        assert_eq!(biz.unread_count, 0);
+        let (provider, account) = ("whatsapp".to_owned(), "biz".to_owned());
+        engine.hibernate_workspace(provider, account, None).unwrap();
+        let awake = list_at(&engine, FfiInboxTab::Inbox, now);
+        let biz_chats = awake.iter().filter(|chat| chat.account_id == "biz");
+        assert_eq!(biz_chats.count(), 2);
+        let (provider, account) = ("slack".to_owned(), "T404".to_owned());
+        let unknown = engine.hibernate_workspace(provider, account, Some(wake));
+        assert!(matches!(unknown, Err(PostboxFfiError::StorageError(_))));
+    }
+
+    #[test]
+    fn pins_lead_the_account_view_but_not_the_unified_inbox() {
+        let engine = engine();
+        let mut older = hub_chat(Provider::Slack, "T001", "slack:T001:C2", 0);
+        older.last_message_ts = "2026-11-30T09:00:00Z".to_owned();
+        let newer = hub_chat(Provider::Slack, "T001", SLACK, 0);
+        let other = hub_chat(Provider::Telegram, "telegram", TELEGRAM, 0);
+        engine.apply_hub_chats(&[older, newer, other]).unwrap();
+        assert!(pin(&engine, "slack", "T001", "slack:T001:C2"));
+        let account = engine.list_view(account_query("slack", "T001")).unwrap();
+        assert_eq!(ids(&account), ["slack:T001:C2", SLACK]);
+        assert!(account[0].pinned);
+        let unified = inbox(&engine);
+        assert_eq!(unified.len(), 3);
+        assert_eq!(unified[2].chat_id, "slack:T001:C2");
+        assert!(unified[2].pinned);
+        assert!(!pin(&engine, "slack", "T001", "slack:T001:C2"));
+        let account = engine.list_view(account_query("slack", "T001")).unwrap();
+        assert_eq!(ids(&account), [SLACK, "slack:T001:C2"]);
+    }
+
+    #[test]
+    fn pinning_stops_at_sixteen_chats() {
+        let engine = engine();
+        let mut chats = Vec::new();
+        for n in 0..17 {
+            let id = format!("telegram:{n}");
+            chats.push(hub_chat(Provider::Telegram, "telegram", &id, 0));
+        }
+        engine.apply_hub_chats(&chats).unwrap();
+        for n in 0..16 {
+            assert!(pin_result(&engine, &format!("telegram:{n}")).unwrap());
+        }
+        let over = pin_result(&engine, "telegram:16");
+        assert!(matches!(over, Err(PostboxFfiError::LimitReached(_))));
+        assert!(!pin_result(&engine, "telegram:0").unwrap());
+        assert!(pin_result(&engine, "telegram:16").unwrap());
+    }
+
+    #[test]
+    fn unread_only_and_account_views_filter_the_list() {
+        let engine = synced();
+        let mut unread = query(FfiInboxTab::Inbox, unix_now());
+        unread.unread_only = true;
+        let chats = engine.list_view(unread).unwrap();
+        assert_eq!(ids(&chats).len(), 3);
+        assert!(chats.iter().all(|chat| chat.unread_count > 0));
+        let biz = engine.list_view(account_query("whatsapp", "biz")).unwrap();
+        assert_eq!(ids(&biz), [BIZ]);
+        let mut half = query(FfiInboxTab::Inbox, unix_now());
+        half.provider = Some("slack".to_owned());
+        let invalid = engine.list_view(half);
+        assert!(matches!(invalid, Err(PostboxFfiError::InternalError(_))));
+    }
+
+    #[test]
+    fn local_search_finds_chat_titles_and_fts_message_snippets() {
+        let engine = synced();
+        let telegram = ChatKey::new(Provider::Telegram, "telegram", TELEGRAM);
+        let sms = ChatKey::new(Provider::Sms, "sms", "sms:+10000000001");
+        let rows = [
+            message(&telegram, "m1", "The invoice is attached"),
+            message(&sms, "m2", "Invoice from the bank"),
+        ];
+        let mut store = engine.lock_store().unwrap();
+        store.upsert_messages_batch(&rows).unwrap();
+        drop(store);
+        let result = engine.search_local("invoice".to_owned(), 20).unwrap();
+        assert_eq!(result.messages.len(), 1);
+        let hit = &result.messages[0];
+        assert_eq!(hit.chat_id, TELEGRAM);
+        assert_eq!(hit.chat_title, "Chat telegram:77");
+        assert_eq!(hit.sender_name, "Alex");
+        assert!(hit.snippet.contains("[invoice]"));
+        let by_title = engine.search_local("slack".to_owned(), 20).unwrap();
+        assert_eq!(ids(&by_title.chats), [SLACK]);
+        assert!(by_title.messages.is_empty());
+        let empty = engine.search_local("  ?! ".to_owned(), 20).unwrap();
+        assert!(empty.chats.is_empty());
+        assert!(empty.messages.is_empty());
+    }
+
+    #[test]
+    fn drafts_persist_per_chat_and_clear_when_empty() {
+        let engine = synced();
+        save_draft(&engine, TELEGRAM, "half-written reply");
+        assert_eq!(load_draft(&engine, TELEGRAM), "half-written reply");
+        assert_eq!(load_draft(&engine, "telegram:404"), "");
+        save_draft(&engine, TELEGRAM, "   ");
+        assert_eq!(load_draft(&engine, TELEGRAM), "   ");
+        save_draft(&engine, TELEGRAM, "");
+        assert_eq!(load_draft(&engine, TELEGRAM), "");
+    }
+
+    #[test]
+    fn empty_poll_keeps_the_cursor() {
+        let batch = sse::into_batch(Some("41".to_owned()), polled(Vec::new(), None));
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("41"));
+        assert!(!batch.reset_required);
+        assert_eq!(batch.event_count, 0);
+        assert!(batch.changed_chat_ids.is_empty());
+    }
+
+    #[test]
+    fn events_advance_the_cursor_and_dedupe_changed_chats() {
+        let events = vec![
+            event(42, "msg", "c1"),
+            event(43, "read", "c1"),
+            event(44, "msg", "c2"),
+        ];
+        let batch = sse::into_batch(Some("41".to_owned()), polled(events, Some("44")));
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("44"));
+        assert_eq!(batch.changed_chat_ids, ["c1", "c2"]);
+        assert_eq!(batch.event_count, 3);
+        assert!(!batch.reset_required);
+    }
+
+    #[test]
+    fn cursor_never_moves_backwards_without_a_reset() {
+        let events = vec![event(7, "msg", "c1")];
+        let batch = sse::into_batch(Some("41".to_owned()), polled(events, Some("7")));
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("41"));
+        let first = sse::into_batch(None, polled(vec![event(3, "msg", "c1")], Some("3")));
+        assert_eq!(first.next_last_event_id.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn reset_event_requires_a_full_resync_and_adopts_the_hub_cursor() {
+        let events = vec![event(3, "reset", ""), event(4, "msg", "c1")];
+        let batch = sse::into_batch(Some("41".to_owned()), polled(events, Some("4")));
+        assert!(batch.reset_required);
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("4"));
+        assert_eq!(batch.changed_chat_ids, ["c1"]);
+    }
+
+    #[test]
+    fn hub_calls_fail_cleanly_before_connecting() {
+        let engine = synced();
+        let poll = engine.poll_sse_once(None, 1_000);
+        assert!(matches!(poll, Err(PostboxFfiError::HubError(_))));
+        let resync = engine.resync_after_reset();
+        assert!(matches!(resync, Err(PostboxFfiError::HubError(_))));
+        let (provider, account) = ("whatsapp".to_owned(), "biz".to_owned());
+        let avatar = engine.fetch_avatar_nonblocking(provider, account, BIZ.to_owned());
+        assert!(matches!(avatar, Err(PostboxFfiError::HubError(_))));
+        let bad_cursor = engine.poll_sse_once(Some("abc".to_owned()), 1_000);
+        assert!(matches!(bad_cursor, Err(PostboxFfiError::HubError(_))));
+    }
+
+    #[test]
+    fn poll_sse_once_resumes_from_the_cursor_and_flags_reset() {
+        let body = "id: 9\ndata: {\"id\":9,\"kind\":\"reset\"}\n\n";
+        let stream = http("200 OK", "text/event-stream", body);
+        let routes = vec![empty_chats(), ("GET /v1/wazig/events", stream)];
+        let (engine, requests) = connected(routes);
+        let batch = engine.poll_sse_once(Some("7".to_owned()), 5_000).unwrap();
+        assert!(batch.reset_required);
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("9"));
+        let events = requested(&requests, "/v1/wazig/events");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].to_ascii_lowercase().contains("last-event-id: 7"));
+        assert_eq!(requested(&requests, "/v1/wazig/chats").len(), 2);
+        engine.resync_after_reset().unwrap();
+        assert_eq!(requested(&requests, "/v1/wazig/chats").len(), 4);
+    }
+
+    #[test]
+    fn poll_sse_once_refreshes_chats_after_live_events() {
+        let body = "id: 12\ndata: {\"id\":12,\"kind\":\"msg\",\"chat\":\"c1\"}\n\n";
+        let stream = http("200 OK", "text/event-stream", body);
+        let routes = vec![empty_chats(), ("GET /v1/wazig/events", stream)];
+        let (engine, requests) = connected(routes);
+        let batch = engine.poll_sse_once(None, 5_000).unwrap();
+        assert!(!batch.reset_required);
+        assert_eq!(batch.next_last_event_id.as_deref(), Some("12"));
+        assert_eq!(batch.changed_chat_ids, ["c1"]);
+        let events = requested(&requests, "/v1/wazig/events");
+        assert!(!events[0].to_ascii_lowercase().contains("last-event-id"));
+        assert_eq!(requested(&requests, "/v1/wazig/chats").len(), 4);
+    }
+
+    #[test]
+    fn avatar_pending_returns_at_once_instead_of_sleeping() {
+        let pending = http("202 Accepted", "text/plain", "");
+        let routes = vec![empty_chats(), ("GET /v1/wazig/avatar/", pending)];
+        let (engine, requests) = connected(routes);
+        let started = Instant::now();
+        assert_eq!(fetch_avatar(&engine, BIZ), FfiAvatarState::Pending);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert_eq!(requested(&requests, "/v1/wazig/avatar/").len(), 1);
+        assert_eq!(cached_avatar(&engine, BIZ), None);
+    }
+
+    #[test]
+    fn ready_avatar_is_cached_for_synchronous_reads() {
+        let ready = http("200 OK", "image/jpeg", "jpeg-bytes");
+        let routes = vec![empty_chats(), ("GET /v1/wazig/avatar/", ready)];
+        let (engine, _) = connected(routes);
+        let state = fetch_avatar(&engine, BIZ);
+        let bytes = b"jpeg-bytes".to_vec();
+        assert_eq!(cached_avatar(&engine, BIZ), Some(bytes.clone()));
+        assert_eq!(state, FfiAvatarState::Ready { bytes });
+    }
+
+    #[test]
+    fn missing_avatar_reports_missing() {
+        let gone = http("404 Not Found", "text/plain", "");
+        let routes = vec![empty_chats(), ("GET /v1/wazig/avatar/", gone)];
+        let (engine, _) = connected(routes);
+        assert_eq!(fetch_avatar(&engine, BIZ), FfiAvatarState::Missing);
     }
 
     #[test]
@@ -521,11 +1586,10 @@ mod tests {
         assert!(visible_in_v1(Provider::Slack));
         assert!(visible_in_v1(Provider::Telegram));
         assert!(visible_in_v1(Provider::Signal));
-        let engine = engine();
-        engine.apply_hub_chats(&fixture()).unwrap();
-        let chats = engine.list_cached_chats(true).unwrap();
+        let engine = synced();
+        let chats = inbox(&engine);
         assert!(chats.iter().all(|chat| chat.provider != "sms"));
-        let accounts = engine.list_cached_accounts().unwrap();
+        let accounts = engine.list_cached_accounts(unix_now()).unwrap();
         assert!(accounts.iter().all(|account| account.provider != "sms"));
         assert_eq!(accounts.len(), 5);
     }
@@ -540,6 +1604,8 @@ mod tests {
         assert!(matches!(unauthorized, PostboxFfiError::InvalidToken(_)));
         let transport = PostboxFfiError::from(Hub::Transport("reset".to_owned()));
         assert!(matches!(transport, PostboxFfiError::HubError(_)));
+        let pins = PostboxFfiError::from(StoreError::PinLimitReached);
+        assert!(matches!(pins, PostboxFfiError::LimitReached(_)));
     }
 
     #[test]

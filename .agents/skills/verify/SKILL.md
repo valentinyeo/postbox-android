@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
+description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
 ---
 
 # Verify a Postbox Android build
@@ -19,7 +19,7 @@ A check run that is not completed and successful, or a missing required file, fa
 
 ## 2. Rust FFI tests
 
-Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs`. They cover Hub URL and token validation, the SQLite store round trip, chat listing, the local archive toggle, archive flags surviving a Hub resync, and SMS hiding.
+Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs`. They cover Hub URL and token validation, the SQLite store round trip, the archive toggle and WhatsApp archive fallback, archive forever, pins and hibernation surviving a Hub resync, chat and workspace hibernation with wake times, the 16-pin cap, unread and account views, FTS search, drafts, the SSE cursor rules (resume with `Last-Event-ID`, never move backwards, Reset forces a full resync), avatar Ready, Pending and Missing without sleeping, and SMS hiding.
 
 Confirm the `postbox-ffi-android` artifact holds `jniLibs/arm64-v8a/libpostbox_ffi.so`, `jniLibs/x86_64/libpostbox_ffi.so` and `kotlin/dev/postbox/android/ffi/postbox_ffi.kt`.
 
@@ -31,9 +31,11 @@ The JUnit XML sits in the test reports artifact under these paths:
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxThemeContrastTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.HubConfigValidatorTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxUiScreenshotTest.xml
+app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.InboxTriageViewModelTest.xml
+app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.LiveSyncTest.xml
 ```
 
-Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources are `app/src/test/java/dev/postbox/android/PostboxThemeContrastTest.kt`, `app/src/test/java/dev/postbox/android/HubConfigValidatorTest.kt` and `app/src/test/java/dev/postbox/android/PostboxUiScreenshotTest.kt`.
+Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
 
 ## 4. Look at every screenshot
 
@@ -45,6 +47,13 @@ app/build/reports/postbox-m1/unified-inbox-zincdark.png
 app/build/reports/postbox-m1/unified-inbox-amoled.png
 app/build/reports/postbox-m1/unified-inbox-light.png
 app/build/reports/postbox-m1/accounts-sheet.png
+app/build/reports/postbox-m1/inbox-unread-only.png
+app/build/reports/postbox-m1/inbox-swipe-archive.png
+app/build/reports/postbox-m1/inbox-undo-snackbar.png
+app/build/reports/postbox-m1/chat-actions-sheet.png
+app/build/reports/postbox-m1/workspace-hibernate-sheet.png
+app/build/reports/postbox-m1/hibernated-wake-now.png
+app/build/reports/postbox-m1/search-fts-results.png
 app/build/reports/postbox-m1/*.txt
 ```
 
@@ -53,7 +62,14 @@ Open each PNG with the Read tool and check it by eye:
 - Hub Connect: the title "Connect your Postbox Hub", a Hub URL field, a masked token with an eye toggle, a red-bordered error banner about https, the "Connect & Sync" button, and the theme chip in the header.
 - Unified Inbox: the title "Inbox" with a green Hub dot, then Search, Unread-only and Settings icons. No account or filter pills under the top bar. A full-height list with round avatars, corner provider badges (W, S, TG, SG), a rounded `#` avatar for Slack channels, bold unread counts and timestamps. A bottom bar with exactly Inbox, Accounts, Hibernated and Archived.
 - Themes: Zinc Dark has a near-black zinc background, AMOLED a pure black background and Light a white one. Text stays readable on each.
-- Accounts sheet: "Unified Inbox" with "All live accounts" and a checkmark, then each WhatsApp, Slack, Telegram and Signal account with unread counts. No SMS row.
+- Accounts sheet: "Unified Inbox" with "All live accounts" and a checkmark, then each WhatsApp, Slack, Telegram and Signal account with unread counts. No SMS row. Side Project reads "Slack · Hibernated, wakes Mon 09:00".
+- Unread only: the envelope icon in the top bar sits on a filled primary circle and only chats with an unread count show.
+- Swipe archive: the Dana Customer row is pulled left over a green panel that reads "Archive" with an archive icon.
+- Undo snackbar: Dana Customer is gone from the list and a snackbar at the bottom reads "Archived Dana Customer" with an "Undo" action.
+- Chat actions sheet: a "Hibernate" group with Later today (In 2 hours), Tomorrow morning (09:00), Next Monday (09:00) and "Hibernate whole WhatsApp Business workspace", then Pin to top of account view, Archive, and a red "Archive forever".
+- Workspace sheet: "Hibernate Acme Workspace" with the same three presets.
+- Hibernated tab: title "Hibernated", Alex with a "Wakes today 12:00" badge above Dana Customer with "Wakes Mon 09:00", each with a "Wake now" button.
+- Search: a search field holding "invoice", a "Chats" group with Dana Customer and #launch-plan, then a "Messages (SQLite FTS)" group with three snippets where "invoice" is highlighted. No SMS result.
 
 Every `.txt` note must contain only `PASS` lines.
 

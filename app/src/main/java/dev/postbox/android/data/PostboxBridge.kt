@@ -1,7 +1,13 @@
 package dev.postbox.android.data
 
 import dev.postbox.android.ffi.FfiAccount
+import dev.postbox.android.ffi.FfiAvatarState
 import dev.postbox.android.ffi.FfiChat
+import dev.postbox.android.ffi.FfiInboxTab
+import dev.postbox.android.ffi.FfiMessageHit
+import dev.postbox.android.ffi.FfiRemoteArchive
+import dev.postbox.android.ffi.FfiViewQuery
+import dev.postbox.android.ffi.HubProbeSummary
 import dev.postbox.android.ffi.PostboxEngine
 import dev.postbox.android.ffi.PostboxFfiException
 import java.io.File
@@ -27,8 +33,11 @@ data class AccountSummary(
     val label: String,
     val state: String,
     val unreadCount: Int,
+    val hibernatedUntil: Long? = null,
 ) {
     val key: String get() = "${provider.wire}:$accountId"
+
+    val filter: AccountFilter.Single get() = AccountFilter.Single(provider, accountId)
 }
 
 data class ChatItem(
@@ -42,7 +51,14 @@ data class ChatItem(
     val unreadCount: Int,
     val lastMessageTs: String,
     val lastMessagePreview: String,
+    val archivedForever: Boolean = false,
+    val hibernatedUntil: Long? = null,
+    val hibernatedByWorkspace: Boolean = false,
 ) {
+    val key: String get() = "${provider.wire}:$accountId:$chatId"
+
+    val accountKey: String get() = "${provider.wire}:$accountId"
+
     val isSlackChannel: Boolean get() = provider == ProviderKind.Slack && isGroup
 
     fun belongsTo(account: AccountFilter.Single): Boolean =
@@ -76,7 +92,55 @@ sealed interface AccountFilter {
     data class Single(val provider: ProviderKind, val accountId: String) : AccountFilter
 }
 
-enum class PostboxErrorKind { InvalidUrl, InvalidToken, Storage, Hub, Internal, NativeUnavailable }
+data class ViewQuery(
+    val tab: InboxTab,
+    val filter: AccountFilter,
+    val unreadOnly: Boolean,
+    val nowUnix: Long,
+)
+
+sealed interface RemoteArchive {
+    data object LocalOnly : RemoteArchive
+
+    data object Synced : RemoteArchive
+
+    data class Failed(val reason: String) : RemoteArchive
+}
+
+sealed interface AvatarState {
+    class Ready(val bytes: ByteArray) : AvatarState
+
+    data object Pending : AvatarState
+
+    data object Missing : AvatarState
+}
+
+data class MessageHit(
+    val provider: ProviderKind,
+    val accountId: String,
+    val chatId: String,
+    val chatTitle: String,
+    val msgId: String,
+    val senderName: String,
+    val snippet: String,
+)
+
+data class SearchResults(val chats: List<ChatItem>, val messages: List<MessageHit>) {
+    val isEmpty: Boolean get() = chats.isEmpty() && messages.isEmpty()
+
+    companion object {
+        val NONE = SearchResults(emptyList(), emptyList())
+    }
+}
+
+data class SyncBatch(
+    val nextLastEventId: String?,
+    val resetRequired: Boolean,
+    val eventCount: Int,
+    val changedChatIds: List<String>,
+)
+
+enum class PostboxErrorKind { InvalidUrl, InvalidToken, Storage, LimitReached, Hub, Internal, NativeUnavailable }
 
 class PostboxException(val kind: PostboxErrorKind, message: String) : Exception(message)
 
@@ -85,11 +149,33 @@ interface PostboxRepository {
 
     fun connectAndSync(credentials: HubCredentials): Result<SyncSummary>
 
-    fun cachedChats(includeArchived: Boolean): Result<List<ChatItem>>
+    fun resync(): Result<SyncSummary>
 
-    fun cachedAccounts(): Result<List<AccountSummary>>
+    fun pollEvents(lastEventId: String?, timeoutMs: Long): Result<SyncBatch>
 
-    fun archiveLocal(chat: ChatItem, archived: Boolean): Result<Unit>
+    fun chats(query: ViewQuery): Result<List<ChatItem>>
+
+    fun accounts(nowUnix: Long): Result<List<AccountSummary>>
+
+    fun archive(chat: ChatItem, archived: Boolean): Result<RemoteArchive>
+
+    fun setArchiveForever(chat: ChatItem, forever: Boolean): Result<Unit>
+
+    fun hibernateChat(chat: ChatItem, wakeAtUnix: Long?): Result<Unit>
+
+    fun hibernateWorkspace(account: AccountFilter.Single, wakeAtUnix: Long?): Result<Unit>
+
+    fun togglePin(chat: ChatItem): Result<Boolean>
+
+    fun search(query: String, limit: Int): Result<SearchResults>
+
+    fun saveDraft(chat: ChatItem, text: String): Result<Unit>
+
+    fun loadDraft(chat: ChatItem): Result<String>
+
+    fun cachedAvatar(chat: ChatItem): Result<ByteArray?>
+
+    fun fetchAvatar(chat: ChatItem): Result<AvatarState>
 
     fun coreVersion(): String
 }
@@ -107,24 +193,87 @@ class NativePostboxRepository(private val dbPath: String) : PostboxRepository {
     }
 
     override fun connectAndSync(credentials: HubCredentials): Result<SyncSummary> = call {
-        val summary = it.connectAndSyncChats(credentials.hubUrl, credentials.bearerToken)
-        SyncSummary(
-            normalizedUrl = summary.normalizedUrl,
-            accountCount = summary.accountCount.toInt(),
-            chatCount = summary.chatCount.toInt(),
+        it.connectAndSyncChats(credentials.hubUrl, credentials.bearerToken).toSyncSummary()
+    }
+
+    override fun resync(): Result<SyncSummary> = call { it.resyncAfterReset().toSyncSummary() }
+
+    override fun pollEvents(lastEventId: String?, timeoutMs: Long): Result<SyncBatch> = call { engine ->
+        val batch = engine.pollSseOnce(lastEventId, timeoutMs.coerceAtLeast(0).toULong())
+        SyncBatch(
+            nextLastEventId = batch.nextLastEventId,
+            resetRequired = batch.resetRequired,
+            eventCount = batch.eventCount.toInt(),
+            changedChatIds = batch.changedChatIds,
         )
     }
 
-    override fun cachedChats(includeArchived: Boolean): Result<List<ChatItem>> = call { engine ->
-        engine.listCachedChats(includeArchived).mapNotNull { it.toChatItem() }
+    override fun chats(query: ViewQuery): Result<List<ChatItem>> = call { engine ->
+        val single = query.filter as? AccountFilter.Single
+        val view = FfiViewQuery(
+            tab = query.tab.toFfi(),
+            provider = single?.provider?.wire,
+            accountId = single?.accountId,
+            unreadOnly = query.unreadOnly,
+            nowUnix = query.nowUnix,
+        )
+        engine.listView(view).mapNotNull { it.toChatItem() }
     }
 
-    override fun cachedAccounts(): Result<List<AccountSummary>> = call { engine ->
-        engine.listCachedAccounts().mapNotNull { it.toAccountSummary() }
+    override fun accounts(nowUnix: Long): Result<List<AccountSummary>> = call { engine ->
+        engine.listCachedAccounts(nowUnix).mapNotNull { it.toAccountSummary() }
     }
 
-    override fun archiveLocal(chat: ChatItem, archived: Boolean): Result<Unit> = call {
-        it.archiveChatLocal(chat.provider.wire, chat.accountId, chat.chatId, archived)
+    override fun archive(chat: ChatItem, archived: Boolean): Result<RemoteArchive> = call {
+        when (val outcome = it.archiveChat(chat.provider.wire, chat.accountId, chat.chatId, archived)) {
+            is FfiRemoteArchive.LocalOnly -> RemoteArchive.LocalOnly
+            is FfiRemoteArchive.Synced -> RemoteArchive.Synced
+            is FfiRemoteArchive.Failed -> RemoteArchive.Failed(outcome.reason)
+        }
+    }
+
+    override fun setArchiveForever(chat: ChatItem, forever: Boolean): Result<Unit> = call {
+        it.setArchiveForever(chat.provider.wire, chat.accountId, chat.chatId, forever)
+    }
+
+    override fun hibernateChat(chat: ChatItem, wakeAtUnix: Long?): Result<Unit> = call {
+        it.hibernateChat(chat.provider.wire, chat.accountId, chat.chatId, wakeAtUnix)
+    }
+
+    override fun hibernateWorkspace(account: AccountFilter.Single, wakeAtUnix: Long?): Result<Unit> = call {
+        it.hibernateWorkspace(account.provider.wire, account.accountId, wakeAtUnix)
+    }
+
+    override fun togglePin(chat: ChatItem): Result<Boolean> = call {
+        it.togglePinChat(chat.provider.wire, chat.accountId, chat.chatId)
+    }
+
+    override fun search(query: String, limit: Int): Result<SearchResults> = call { engine ->
+        val found = engine.searchLocal(query, limit.coerceAtLeast(1).toUInt())
+        SearchResults(
+            chats = found.chats.mapNotNull { it.toChatItem() },
+            messages = found.messages.mapNotNull { it.toMessageHit() },
+        )
+    }
+
+    override fun saveDraft(chat: ChatItem, text: String): Result<Unit> = call {
+        it.saveDraft(chat.provider.wire, chat.accountId, chat.chatId, text)
+    }
+
+    override fun loadDraft(chat: ChatItem): Result<String> = call {
+        it.loadDraft(chat.provider.wire, chat.accountId, chat.chatId)
+    }
+
+    override fun cachedAvatar(chat: ChatItem): Result<ByteArray?> = call {
+        it.getCachedAvatar(chat.provider.wire, chat.accountId, chat.chatId)
+    }
+
+    override fun fetchAvatar(chat: ChatItem): Result<AvatarState> = call {
+        when (val state = it.fetchAvatarNonblocking(chat.provider.wire, chat.accountId, chat.chatId)) {
+            is FfiAvatarState.Ready -> AvatarState.Ready(state.bytes)
+            is FfiAvatarState.Pending -> AvatarState.Pending
+            is FfiAvatarState.Missing -> AvatarState.Missing
+        }
     }
 
     override fun coreVersion(): String = call { it.coreVersion() }.getOrElse { "postbox-ffi unavailable" }
@@ -146,12 +295,25 @@ internal fun Throwable.toPostboxException(): PostboxException {
         is PostboxFfiException.InvalidUrl -> PostboxException(PostboxErrorKind.InvalidUrl, text)
         is PostboxFfiException.InvalidToken -> PostboxException(PostboxErrorKind.InvalidToken, text)
         is PostboxFfiException.StorageException -> PostboxException(PostboxErrorKind.Storage, text)
+        is PostboxFfiException.LimitReached -> PostboxException(PostboxErrorKind.LimitReached, text)
         is PostboxFfiException.HubException -> PostboxException(PostboxErrorKind.Hub, text)
         is PostboxFfiException.InternalException -> PostboxException(PostboxErrorKind.Internal, text)
         is LinkageError -> PostboxException(PostboxErrorKind.NativeUnavailable, "Native Postbox core is unavailable")
         else -> PostboxException(PostboxErrorKind.Internal, text.ifEmpty { javaClass.simpleName })
     }
 }
+
+private fun InboxTab.toFfi(): FfiInboxTab = when (this) {
+    InboxTab.Inbox, InboxTab.Accounts -> FfiInboxTab.INBOX
+    InboxTab.Hibernated -> FfiInboxTab.HIBERNATED
+    InboxTab.Archived -> FfiInboxTab.ARCHIVED
+}
+
+private fun HubProbeSummary.toSyncSummary() = SyncSummary(
+    normalizedUrl = normalizedUrl,
+    accountCount = accountCount.toInt(),
+    chatCount = chatCount.toInt(),
+)
 
 private fun FfiChat.toChatItem(): ChatItem? {
     val kind = ProviderKind.fromWire(provider) ?: return null
@@ -166,129 +328,18 @@ private fun FfiChat.toChatItem(): ChatItem? {
         unreadCount = unreadCount.toInt(),
         lastMessageTs = lastMsgTs,
         lastMessagePreview = lastMsgPreview,
+        archivedForever = archivedForever,
+        hibernatedUntil = hibernatedUntil,
+        hibernatedByWorkspace = hibernatedByWorkspace,
     )
 }
 
 private fun FfiAccount.toAccountSummary(): AccountSummary? {
     val kind = ProviderKind.fromWire(provider) ?: return null
-    return AccountSummary(kind, accountId, label, state, unreadCount.toInt())
+    return AccountSummary(kind, accountId, label, state, unreadCount.toInt(), hibernatedUntil)
 }
 
-class InMemoryPostboxRepository(
-    chats: List<ChatItem> = PostboxFixtures.chats,
-    private val accounts: List<AccountSummary> = PostboxFixtures.accounts,
-) : PostboxRepository {
-    private val chats = chats.toMutableList()
-
-    override fun validate(credentials: HubCredentials): Result<String> =
-        when (val check = HubConfigValidator.validate(credentials.hubUrl, credentials.bearerToken)) {
-            is HubValidation.Valid -> Result.success(check.normalizedUrl)
-            is HubValidation.Invalid -> Result.failure(check.toException())
-        }
-
-    override fun connectAndSync(credentials: HubCredentials): Result<SyncSummary> =
-        validate(credentials).map { SyncSummary(it, accounts.size, chats.size) }
-
-    override fun cachedChats(includeArchived: Boolean): Result<List<ChatItem>> =
-        Result.success(chats.filter { includeArchived || !it.archived })
-
-    override fun cachedAccounts(): Result<List<AccountSummary>> = Result.success(accounts)
-
-    override fun archiveLocal(chat: ChatItem, archived: Boolean): Result<Unit> {
-        val index = chats.indexOfFirst { it.provider == chat.provider && it.chatId == chat.chatId }
-        if (index < 0) {
-            return Result.failure(PostboxException(PostboxErrorKind.Storage, "chat is not cached"))
-        }
-        chats[index] = chats[index].copy(archived = archived)
-        return Result.success(Unit)
-    }
-
-    override fun coreVersion(): String = "in-memory fixtures"
-}
-
-object PostboxFixtures {
-    val accounts: List<AccountSummary> = listOf(
-        AccountSummary(ProviderKind.WhatsApp, "biz", "WhatsApp Business", "live", 3),
-        AccountSummary(ProviderKind.WhatsApp, "personal", "WhatsApp Personal", "live", 1),
-        AccountSummary(ProviderKind.Slack, "T001", "Acme Workspace", "live", 4),
-        AccountSummary(ProviderKind.Slack, "T002", "Side Project", "live", 0),
-        AccountSummary(ProviderKind.Telegram, "telegram", "Telegram", "live", 2),
-        AccountSummary(ProviderKind.Signal, "signal", "Signal", "live", 0),
-        AccountSummary(ProviderKind.Sms, "sms", "Phone SMS", "live", 5),
-    )
-
-    val chats: List<ChatItem> = listOf(
-        chat(ProviderKind.WhatsApp, "biz", "biz:4917@s.whatsapp.net", "Dana Customer", false, 3, "10:42", "Can you send the invoice?"),
-        chat(ProviderKind.Slack, "T001", "slack:T001:C01", "design-review", true, 4, "10:31", "New mockups are up"),
-        chat(ProviderKind.Telegram, "telegram", "telegram:881", "Alex", false, 2, "09:58", "Voice note (0:14)"),
-        chat(ProviderKind.WhatsApp, "personal", "personal:4915@s.whatsapp.net", "Family", true, 1, "09:12", "Dinner at 7?"),
-        chat(ProviderKind.Signal, "signal", "signal:+10000000001", "Sam", false, 0, "08:40", "Sounds good"),
-        chat(ProviderKind.Slack, "T002", "slack:T002:D02", "Jordan", false, 0, "07:05", "Shipped the fix"),
-        chat(ProviderKind.Sms, "sms", "sms:+10000000002", "SMS Bank Alerts", false, 5, "06:00", "Your code is ready"),
-        chat(ProviderKind.Telegram, "telegram", "telegram:882", "Old Group", true, 0, "05:00", "Archived thread", archived = true),
-    )
-
-    private fun chat(
-        provider: ProviderKind,
-        accountId: String,
-        chatId: String,
-        title: String,
-        isGroup: Boolean,
-        unread: Int,
-        time: String,
-        preview: String,
-        archived: Boolean = false,
-    ) = ChatItem(
-        provider = provider,
-        accountId = accountId,
-        chatId = chatId,
-        title = title,
-        isGroup = isGroup,
-        archived = archived,
-        pinned = false,
-        unreadCount = unread,
-        lastMessageTs = "2026-12-01T$time:00Z",
-        lastMessagePreview = preview,
-    )
-}
-
-object InboxQuery {
-    fun visibleAccounts(accounts: List<AccountSummary>): List<AccountSummary> =
-        accounts.filter { it.provider.visibleInV1 }
-
-    fun visibleChats(
-        chats: List<ChatItem>,
-        filter: AccountFilter,
-        tab: InboxTab,
-        unreadOnly: Boolean,
-        query: String,
-    ): List<ChatItem> {
-        val needle = query.trim()
-        return chats.filter { chat ->
-            chat.provider.visibleInV1 &&
-                matchesTab(chat, tab) &&
-                (filter !is AccountFilter.Single || chat.belongsTo(filter)) &&
-                (!unreadOnly || chat.unreadCount > 0) &&
-                (needle.isEmpty() || chat.matches(needle))
-        }
-    }
-
-    fun title(filter: AccountFilter, accounts: List<AccountSummary>): String = when (filter) {
-        AccountFilter.AllLive -> "Inbox"
-        is AccountFilter.Single -> accounts.firstOrNull {
-            it.provider == filter.provider && it.accountId == filter.accountId
-        }?.label ?: "Inbox"
-    }
-
-    fun unifiedUnread(accounts: List<AccountSummary>): Int =
-        visibleAccounts(accounts).sumOf { it.unreadCount }
-
-    private fun matchesTab(chat: ChatItem, tab: InboxTab): Boolean = when (tab) {
-        InboxTab.Inbox, InboxTab.Accounts -> !chat.archived
-        InboxTab.Archived -> chat.archived
-        InboxTab.Hibernated -> false
-    }
-
-    private fun ChatItem.matches(needle: String): Boolean =
-        title.contains(needle, ignoreCase = true) || lastMessagePreview.contains(needle, ignoreCase = true)
+private fun FfiMessageHit.toMessageHit(): MessageHit? {
+    val kind = ProviderKind.fromWire(provider) ?: return null
+    return MessageHit(kind, accountId, chatId, chatTitle, msgId, senderName, snippet)
 }

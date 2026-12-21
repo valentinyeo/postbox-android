@@ -4,24 +4,40 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.postbox.android.data.AccountFilter
 import dev.postbox.android.data.AccountSummary
+import dev.postbox.android.data.AvatarCacheManager
 import dev.postbox.android.data.ChatItem
+import dev.postbox.android.data.HibernatePreset
+import dev.postbox.android.data.HibernatePresets
 import dev.postbox.android.data.HubConfigValidator
 import dev.postbox.android.data.HubCredentialStore
 import dev.postbox.android.data.HubCredentials
 import dev.postbox.android.data.HubValidation
+import dev.postbox.android.data.InboxQuery
 import dev.postbox.android.data.InboxTab
+import dev.postbox.android.data.MAX_PINS
 import dev.postbox.android.data.PostboxErrorKind
 import dev.postbox.android.data.PostboxException
 import dev.postbox.android.data.PostboxRepository
+import dev.postbox.android.data.RemoteArchive
+import dev.postbox.android.data.SearchResults
+import dev.postbox.android.data.SseSyncCoordinator
+import dev.postbox.android.data.SyncStatus
 import dev.postbox.android.data.ThemeMode
 import dev.postbox.android.data.ThemePreferences
+import dev.postbox.android.data.ViewQuery
+import java.time.ZoneId
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 data class ConnectUiState(
@@ -32,17 +48,32 @@ data class ConnectUiState(
     val error: String? = null,
 )
 
+data class UndoArchive(val chat: ChatItem, val serial: Long)
+
+data class Notice(val message: String, val serial: Long)
+
+data class SearchUiState(
+    val open: Boolean = false,
+    val query: String = "",
+    val results: SearchResults = SearchResults.NONE,
+)
+
 data class InboxUiState(
     val chats: List<ChatItem> = emptyList(),
     val accounts: List<AccountSummary> = emptyList(),
     val filter: AccountFilter = AccountFilter.AllLive,
     val tab: InboxTab = InboxTab.Inbox,
     val unreadOnly: Boolean = false,
-    val query: String = "",
     val hubUrl: String = "",
     val hubOnline: Boolean = false,
     val coreVersion: String = "",
+    val nowUnix: Long = 0,
     val error: String? = null,
+    val undo: UndoArchive? = null,
+    val notice: Notice? = null,
+    val actionsFor: ChatItem? = null,
+    val workspaceFor: AccountFilter.Single? = null,
+    val search: SearchUiState = SearchUiState(),
 )
 
 data class PostboxUiState(
@@ -57,9 +88,26 @@ class PostboxViewModel(
     private val credentials: HubCredentialStore,
     private val themes: ThemePreferences,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(PostboxUiState(theme = themes.load()))
     val state: StateFlow<PostboxUiState> = mutableState.asStateFlow()
+
+    private val avatarCache = AvatarCacheManager(repository, viewModelScope, io)
+    val avatars: StateFlow<Map<String, ByteArray>> = avatarCache.avatars
+
+    private val hubReady = CompletableDeferred<Unit>()
+    private val liveSync = SseSyncCoordinator(
+        repository = repository,
+        onChanged = { reloadCache() },
+        onStatus = { status -> updateInbox { it.copy(hubOnline = status == SyncStatus.Live) } },
+        io = io,
+    )
+    private var serial = 0L
+    private var wakeTimer: Job? = null
+    private var searchJob: Job? = null
+    private val draftLock = Mutex()
 
     init {
         viewModelScope.launch {
@@ -74,6 +122,13 @@ class PostboxViewModel(
             reloadCache()
             sync(saved)
         }
+    }
+
+    fun currentZone(): ZoneId = zone()
+
+    suspend fun runLiveSync() {
+        hubReady.await()
+        liveSync.run()
     }
 
     fun onHubUrlChange(value: String) = updateConnect { it.copy(hubUrl = value, error = null) }
@@ -96,20 +151,135 @@ class PostboxViewModel(
         mutableState.update { it.copy(theme = mode) }
     }
 
-    fun onSelectTab(tab: InboxTab) = updateInbox { it.copy(tab = tab) }
+    fun onSelectTab(tab: InboxTab) = refreshAfter { it.copy(tab = tab) }
 
-    fun onSelectFilter(filter: AccountFilter) = updateInbox { it.copy(filter = filter, tab = InboxTab.Inbox) }
+    fun onSelectFilter(filter: AccountFilter) = refreshAfter { it.copy(filter = filter, tab = InboxTab.Inbox) }
 
-    fun onToggleUnreadOnly() = updateInbox { it.copy(unreadOnly = !it.unreadOnly) }
+    fun onToggleUnreadOnly() = refreshAfter { it.copy(unreadOnly = !it.unreadOnly) }
 
-    fun onQueryChange(query: String) = updateInbox { it.copy(query = query) }
+    fun onSwipeArchive(chat: ChatItem) {
+        val token = nextSerial()
+        updateInbox { inbox ->
+            inbox.copy(chats = inbox.chats.filterNot { it.key == chat.key }, undo = UndoArchive(chat, token))
+        }
+        archive(chat, archived = true)
+    }
 
-    fun onToggleArchive(chat: ChatItem) {
+    fun onUndoArchive(undo: UndoArchive) {
+        updateInbox { if (it.undo == undo) it.copy(undo = null) else it }
+        archive(undo.chat, archived = false)
+    }
+
+    fun onUndoShown(undo: UndoArchive) = updateInbox { if (it.undo == undo) it.copy(undo = null) else it }
+
+    fun onNoticeShown(notice: Notice) = updateInbox { if (it.notice == notice) it.copy(notice = null) else it }
+
+    fun onOpenActions(chat: ChatItem) = updateInbox { it.copy(actionsFor = chat) }
+
+    fun onDismissActions() = updateInbox { it.copy(actionsFor = null) }
+
+    fun onOpenWorkspace(account: AccountFilter.Single) = updateInbox { it.copy(actionsFor = null, workspaceFor = account) }
+
+    fun onDismissWorkspace() = updateInbox { it.copy(workspaceFor = null) }
+
+    fun onHibernate(chat: ChatItem, preset: HibernatePreset) {
+        val wake = HibernatePresets.wakeAt(preset, clock(), zone())
+        mutate(close = true) { repository.hibernateChat(chat, wake) }
+    }
+
+    fun onHibernateWorkspace(account: AccountFilter.Single, preset: HibernatePreset) {
+        val wake = HibernatePresets.wakeAt(preset, clock(), zone())
+        mutate(close = true) { repository.hibernateWorkspace(account, wake) }
+    }
+
+    fun onWakeNow(chat: ChatItem) = mutate {
+        repository.hibernateChat(chat, null).mapCatching {
+            if (chat.hibernatedByWorkspace) {
+                val account = AccountFilter.Single(chat.provider, chat.accountId)
+                repository.hibernateWorkspace(account, null).getOrThrow()
+            }
+        }
+    }
+
+    fun onTogglePin(chat: ChatItem) = mutate(close = true) { repository.togglePin(chat) }
+
+    fun onArchiveFromSheet(chat: ChatItem) {
+        updateInbox { it.copy(actionsFor = null) }
+        onSwipeArchive(chat)
+    }
+
+    fun onArchiveForever(chat: ChatItem) = mutate(close = true) { repository.setArchiveForever(chat, true) }
+
+    fun onUnarchive(chat: ChatItem) = archive(chat, archived = false)
+
+    fun onOpenSearch() = updateInbox { it.copy(search = SearchUiState(open = true)) }
+
+    fun onCloseSearch() {
+        searchJob?.cancel()
+        updateInbox { it.copy(search = SearchUiState()) }
+    }
+
+    fun onSearchQueryChange(query: String) {
+        updateInbox { it.copy(search = it.search.copy(query = query)) }
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            updateInbox { it.copy(search = it.search.copy(results = SearchResults.NONE)) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            val found = withContext(io) { repository.search(query, SEARCH_LIMIT) }
+            found.onSuccess { results ->
+                updateInbox { if (it.search.query == query) it.copy(search = it.search.copy(results = results)) else it }
+            }.onFailure { showNotice(it.userMessage()) }
+        }
+    }
+
+    fun onDraftChange(chat: ChatItem, text: String) {
         viewModelScope.launch {
-            val result = withContext(io) { repository.archiveLocal(chat, !chat.archived) }
-            result.onFailure { error -> updateInbox { it.copy(error = error.userMessage()) } }
+            draftLock.withLock { withContext(io) { repository.saveDraft(chat, text) } }
+                .onFailure { showNotice(it.userMessage()) }
+        }
+    }
+
+    suspend fun loadDraft(chat: ChatItem): String =
+        draftLock.withLock { withContext(io) { repository.loadDraft(chat) } }.getOrDefault("")
+
+    fun onSearchResult(account: AccountFilter.Single) {
+        onCloseSearch()
+        refreshAfter { it.copy(filter = account, tab = InboxTab.Inbox) }
+    }
+
+    private fun archive(chat: ChatItem, archived: Boolean) {
+        viewModelScope.launch {
+            val result = withContext(io) { repository.archive(chat, archived) }
+            result.onSuccess { remote ->
+                if (remote is RemoteArchive.Failed) showNotice("Archived here only. WhatsApp did not confirm: ${remote.reason}")
+            }.onFailure { showNotice(it.userMessage()) }
             reloadCache()
         }
+    }
+
+    private fun mutate(close: Boolean = false, action: () -> Result<*>) {
+        if (close) updateInbox { it.copy(actionsFor = null, workspaceFor = null) }
+        viewModelScope.launch {
+            withContext(io) { action() }.onFailure { showNotice(it.userMessage()) }
+            reloadCache()
+        }
+    }
+
+    private fun refreshAfter(transform: (InboxUiState) -> InboxUiState) {
+        updateInbox(transform)
+        viewModelScope.launch { reloadCache() }
+    }
+
+    private fun showNotice(message: String) {
+        val notice = Notice(message, nextSerial())
+        updateInbox { it.copy(notice = notice) }
+    }
+
+    private fun nextSerial(): Long {
+        serial += 1
+        return serial
     }
 
     private fun connect(hub: HubCredentials) {
@@ -126,6 +296,7 @@ class PostboxViewModel(
                         inbox = it.inbox.copy(hubUrl = summary.normalizedUrl, hubOnline = true, error = null),
                     )
                 }
+                hubReady.complete(Unit)
                 reloadCache()
             }.onFailure { error ->
                 updateConnect { it.copy(connecting = false, error = error.userMessage()) }
@@ -136,19 +307,45 @@ class PostboxViewModel(
     private suspend fun sync(hub: HubCredentials) {
         val result = withContext(io) { repository.connectAndSync(hub) }
         updateInbox { it.copy(hubOnline = result.isSuccess, error = result.exceptionOrNull()?.userMessage()) }
+        hubReady.complete(Unit)
         if (result.isSuccess) reloadCache()
     }
 
     private suspend fun reloadCache() {
-        val chats = withContext(io) { repository.cachedChats(includeArchived = true) }
-        val accounts = withContext(io) { repository.cachedAccounts() }
+        val now = clock()
+        val inbox = mutableState.value.inbox
+        val query = ViewQuery(inbox.tab, inbox.filter, inbox.unreadOnly, now)
+        val chats = withContext(io) { repository.chats(query) }
+        val accounts = withContext(io) { repository.accounts(now) }
         val version = withContext(io) { repository.coreVersion() }
+        val visible = chats.getOrNull()
+        if (visible != null) {
+            withContext(io) { avatarCache.preload(visible) }
+            avatarCache.request(visible)
+        }
         updateInbox {
+            val stale = it.tab != inbox.tab || it.filter != inbox.filter || it.unreadOnly != inbox.unreadOnly
             it.copy(
-                chats = chats.getOrDefault(it.chats),
+                chats = if (stale) it.chats else visible ?: it.chats,
                 accounts = accounts.getOrDefault(it.accounts),
                 coreVersion = version,
+                nowUnix = now,
+                error = chats.exceptionOrNull()?.userMessage() ?: it.error,
             )
+        }
+        scheduleWake(now)
+    }
+
+    private suspend fun scheduleWake(now: Long) {
+        val sleeping = withContext(io) {
+            repository.chats(ViewQuery(InboxTab.Hibernated, AccountFilter.AllLive, false, now))
+        }.getOrDefault(emptyList())
+        val soonest = sleeping.mapNotNull { it.hibernatedUntil }.minOrNull()
+        wakeTimer?.cancel()
+        if (soonest == null) return
+        wakeTimer = viewModelScope.launch {
+            delay((soonest - now).coerceAtLeast(1) * 1_000)
+            reloadCache()
         }
     }
 
@@ -159,6 +356,15 @@ class PostboxViewModel(
     private fun updateInbox(transform: (InboxUiState) -> InboxUiState) {
         mutableState.update { it.copy(inbox = transform(it.inbox)) }
     }
+
+    companion object {
+        const val SEARCH_LIMIT = 50
+    }
+}
+
+fun InboxUiState.title(): String = when (tab) {
+    InboxTab.Archived, InboxTab.Hibernated -> tab.label
+    InboxTab.Inbox, InboxTab.Accounts -> InboxQuery.title(filter, accounts)
 }
 
 fun Throwable.userMessage(): String {
@@ -168,6 +374,7 @@ fun Throwable.userMessage(): String {
         PostboxErrorKind.InvalidToken -> "The Hub rejected this token. Check it and try again."
         PostboxErrorKind.Hub -> "Could not reach your Hub: ${failure.message}"
         PostboxErrorKind.Storage -> "Local cache error: ${failure.message}"
+        PostboxErrorKind.LimitReached -> "You can pin up to $MAX_PINS chats. Unpin one first."
         PostboxErrorKind.NativeUnavailable -> "The Postbox core is missing from this build."
         PostboxErrorKind.Internal -> failure.message ?: "Something went wrong"
     }

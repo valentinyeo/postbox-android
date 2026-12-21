@@ -19,7 +19,7 @@ The script runs the model, then makes three planted bugs and requires TLC to cat
 2. **SSE cursor.** `lastEventId` only advances (`CursorMonotonic`) and never passes the Hub head (`CursorNeverAhead`). This mirrors the postbox-hub `SseParser` rule: advance `last_event_id` only after an event fully validates.
 3. **Replay versus Reset.** A reconnect inside the Hub retention window resumes from `Last-Event-ID`. A cursor older than the window must take a Reset: a full chat refetch that jumps the cursor to the head. `CaughtUpMeansConsistent` says a live client whose cursor equals the head has the same chat versions as the Hub.
 4. **Outbox idempotency.** Each send carries a `client_id`. Retries reuse it, and replies can be lost after the Hub accepted the send. `SendsAreIdempotent` says the Hub delivers each `client_id` at most once. `ConfirmedWasDelivered` and `ConfirmedIsFinal` say a confirmed send really reached the Hub and never moves again. Sends that run out of attempts end up held, never silently resent.
-5. **Local archive and hibernate.** `SyncKeepsLocalFlags` says Reset, Resume, event delivery and the safety poll never change `archivedLocal` or `hibernated`. `LocallyHiddenNeverInInbox` keeps those chats out of the inbox. In code, `apply_hub_chats` in `rust/postbox-ffi/src/lib.rs` reads each cached chat's `archived_local` before the batch upsert. The Rust test `hub_resync_preserves_local_archive_flag` checks the same rule.
+5. **Local archive and hibernate.** `SyncKeepsLocalFlags` says Reset, Resume, event delivery and the safety poll never change `archivedLocal` or `hibernated`. `LocallyHiddenNeverInInbox` keeps those chats out of the inbox. In code, `apply_hub_chats` in `rust/postbox-ffi/src/lib.rs` reads each cached chat's `archived_local` before the batch upsert. The Rust test `hub_resync_preserves_archive_forever_pins_and_hibernation` checks the same rule, and `poll_sse_once_resumes_from_the_cursor_and_flags_reset` with `cursor_never_moves_backwards_without_a_reset` cover the cursor side. On Android, `SyncReducer` in `app/src/main/java/dev/postbox/android/data/SseSyncCoordinator.kt` saves the new cursor only after `resync_after_reset` succeeds.
 
 ## Planted bugs the script must catch
 
@@ -35,6 +35,6 @@ The script runs the model, then makes three planted bugs and requires TLC to cat
 
 ## Keeping the model true to the code
 
-- If you change `apply_hub_chats`, `archive_chat_local` or the chat upsert in `rust/postbox-ffi/src/lib.rs`, re-read the matching action (`Reset`, `SafetyPoll`, `ArchiveLocal`) and rerun the script.
+- If you change `apply_hub_chats`, `archive_chat`, `write_archived`, `poll_sse_once`, `rust/postbox-ffi/src/sse.rs` or the chat upsert in `rust/postbox-ffi/src/lib.rs`, re-read the matching action (`Reset`, `SafetyPoll`, `ArchiveLocal`) and rerun the script.
 - If you bump the postbox-rs pin, diff `crates/postbox-hub/src/sse.rs`, `crates/postbox-hub/src/sync.rs` and `crates/postbox-core/src/outbox.rs` between the old and new revisions. Update the model before trusting a green run.
 - Add a new invariant together with a mutation in `formal/check.sh` that breaks it. An invariant no mutation can break proves nothing.
