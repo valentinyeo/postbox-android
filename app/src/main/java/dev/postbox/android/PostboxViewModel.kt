@@ -15,15 +15,18 @@ import dev.postbox.android.data.HubValidation
 import dev.postbox.android.data.InboxQuery
 import dev.postbox.android.data.InboxTab
 import dev.postbox.android.data.MAX_PINS
+import dev.postbox.android.data.MessageItem
 import dev.postbox.android.data.PostboxErrorKind
 import dev.postbox.android.data.PostboxException
 import dev.postbox.android.data.PostboxRepository
+import dev.postbox.android.data.ProviderKind
 import dev.postbox.android.data.RemoteArchive
 import dev.postbox.android.data.SearchResults
 import dev.postbox.android.data.SseSyncCoordinator
 import dev.postbox.android.data.SyncStatus
 import dev.postbox.android.data.ThemeMode
 import dev.postbox.android.data.ThemePreferences
+import dev.postbox.android.data.ThreadHelpers
 import dev.postbox.android.data.ViewQuery
 import java.time.ZoneId
 import kotlinx.coroutines.CompletableDeferred
@@ -76,11 +79,29 @@ data class InboxUiState(
     val search: SearchUiState = SearchUiState(),
 )
 
+data class ThreadUiState(
+    val chat: ChatItem,
+    val accountLabel: String = "",
+    val messages: List<MessageItem> = emptyList(),
+    val loading: Boolean = false,
+    val draft: String = "",
+    val replyTo: MessageItem? = null,
+    val activeSlackThreadRootId: String? = null,
+    val slackThreadDraft: String = "",
+    val slackThreadBroadcast: Boolean = false,
+    val actionsFor: MessageItem? = null,
+    val reactionPickerFor: MessageItem? = null,
+    val recentEmojis: List<String> = ThreadHelpers.DEFAULT_RECENT_EMOJIS,
+    val nowUnix: Long = 0,
+    val notice: Notice? = null,
+)
+
 data class PostboxUiState(
     val connected: Boolean = false,
     val theme: ThemeMode = ThemeMode.ZincDark,
     val connect: ConnectUiState = ConnectUiState(),
     val inbox: InboxUiState = InboxUiState(),
+    val thread: ThreadUiState? = null,
 )
 
 class PostboxViewModel(
@@ -100,7 +121,10 @@ class PostboxViewModel(
     private val hubReady = CompletableDeferred<Unit>()
     private val liveSync = SseSyncCoordinator(
         repository = repository,
-        onChanged = { reloadCache() },
+        onChanged = {
+            reloadCache()
+            refreshOpenThread()
+        },
         onStatus = { status -> updateInbox { it.copy(hubOnline = status == SyncStatus.Live) } },
         io = io,
     )
@@ -249,6 +273,250 @@ class PostboxViewModel(
         refreshAfter { it.copy(filter = account, tab = InboxTab.Inbox) }
     }
 
+    fun onOpenChat(chat: ChatItem) {
+        val label = mutableState.value.inbox.accounts
+            .firstOrNull { it.provider == chat.provider && it.accountId == chat.accountId }
+            ?.label
+            ?: chat.accountId
+        val now = clock()
+        mutableState.update {
+            it.copy(
+                thread = ThreadUiState(
+                    chat = chat,
+                    accountLabel = label,
+                    loading = true,
+                    nowUnix = now,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val draft = draftLock.withLock { withContext(io) { repository.loadDraft(chat) } }.getOrDefault("")
+            val loaded = withContext(io) { repository.loadMessages(chat, MESSAGE_PAGE_LIMIT) }
+            val latestIncoming = loaded.getOrNull()?.lastOrNull { !it.fromMe && !it.deleted }?.msgId
+            if (chat.unreadCount > 0) {
+                withContext(io) { repository.markChatRead(chat, latestIncoming) }
+            }
+            updateThreadIf(chat.key) { current ->
+                current.copy(
+                    messages = loaded.getOrDefault(current.messages),
+                    loading = false,
+                    draft = if (current.draft.isEmpty()) draft else current.draft,
+                    nowUnix = clock(),
+                )
+            }
+            loaded.onFailure { showThreadNotice(it.userMessage()) }
+            reloadCache()
+        }
+    }
+
+    fun onCloseChat() {
+        mutableState.update { it.copy(thread = null) }
+        viewModelScope.launch { reloadCache() }
+    }
+
+    fun onThreadDraftChange(text: String) {
+        val thread = mutableState.value.thread ?: return
+        updateThread { it.copy(draft = text) }
+        onDraftChange(thread.chat, text)
+    }
+
+    fun onStartReply(message: MessageItem) {
+        val thread = mutableState.value.thread ?: return
+        if (thread.chat.isSlackChannel) {
+            val rootId = message.replyToId?.takeIf { it.isNotEmpty() } ?: message.msgId
+            updateThread { it.copy(actionsFor = null, activeSlackThreadRootId = rootId) }
+        } else {
+            updateThread { it.copy(actionsFor = null, replyTo = message) }
+        }
+    }
+
+    fun onCancelReply() = updateThread { it.copy(replyTo = null) }
+
+    fun onSendMessage() {
+        val thread = mutableState.value.thread ?: return
+        val text = thread.draft.trim()
+        if (text.isEmpty()) return
+        val replyId = thread.replyTo?.msgId
+        val clientId = ThreadHelpers.newClientId()
+        updateThread { it.copy(draft = "", replyTo = null) }
+        viewModelScope.launch {
+            draftLock.withLock { withContext(io) { repository.saveDraft(thread.chat, "") } }
+            val sent = withContext(io) {
+                repository.sendTextMessage(
+                    chat = thread.chat,
+                    text = text,
+                    replyToId = replyId,
+                    threadTs = null,
+                    replyBroadcast = false,
+                    clientId = clientId,
+                )
+            }
+            sent.onFailure { showThreadNotice(it.userMessage()) }
+            refreshOpenThread()
+            reloadCache()
+        }
+    }
+
+    fun onResendMessage(message: MessageItem) {
+        val thread = mutableState.value.thread ?: return
+        val cid = message.clientId?.takeIf(ThreadHelpers::isValidClientId)
+            ?: message.msgId.takeIf(ThreadHelpers::isValidClientId)
+            ?: ThreadHelpers.newClientId()
+        updateThread { it.copy(actionsFor = null) }
+        viewModelScope.launch {
+            val isSlackThread = thread.chat.provider == ProviderKind.Slack && !message.replyToId.isNullOrEmpty()
+            val sent = withContext(io) {
+                repository.sendTextMessage(
+                    chat = thread.chat,
+                    text = message.body,
+                    replyToId = if (isSlackThread) null else message.replyToId,
+                    threadTs = if (isSlackThread) message.replyToId else null,
+                    replyBroadcast = message.replyBroadcast,
+                    clientId = cid,
+                )
+            }
+            sent.onFailure { showThreadNotice(it.userMessage()) }
+            refreshOpenThread()
+            reloadCache()
+        }
+    }
+
+    fun onToggleReaction(message: MessageItem, emoji: String) {
+        val thread = mutableState.value.thread ?: return
+        val remove = message.reactions.any { it.emoji == emoji && it.fromMe }
+        updateThread { current ->
+            val recents = if (!remove && emoji.isNotEmpty()) {
+                (listOf(emoji) + current.recentEmojis.filterNot { it == emoji }).take(12)
+            } else {
+                current.recentEmojis
+            }
+            current.copy(
+                actionsFor = null,
+                reactionPickerFor = null,
+                recentEmojis = recents,
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(io) { repository.reactToMessage(thread.chat, message.msgId, emoji, remove) }
+            res.onFailure { showThreadNotice(it.userMessage()) }
+            refreshOpenThread()
+        }
+    }
+
+    fun onOpenSlackThread(rootMsgId: String) = updateThread {
+        it.copy(
+            actionsFor = null,
+            activeSlackThreadRootId = rootMsgId,
+            slackThreadDraft = "",
+            slackThreadBroadcast = false,
+        )
+    }
+
+    fun onCloseSlackThread() = updateThread {
+        it.copy(activeSlackThreadRootId = null, slackThreadDraft = "", slackThreadBroadcast = false)
+    }
+
+    fun onSlackThreadDraftChange(text: String) = updateThread { it.copy(slackThreadDraft = text) }
+
+    fun onToggleSlackBroadcast() = updateThread { it.copy(slackThreadBroadcast = !it.slackThreadBroadcast) }
+
+    fun onSendSlackThreadReply() {
+        val thread = mutableState.value.thread ?: return
+        val rootId = thread.activeSlackThreadRootId ?: return
+        val text = thread.slackThreadDraft.trim()
+        if (text.isEmpty()) return
+        val broadcast = thread.slackThreadBroadcast
+        val clientId = ThreadHelpers.newClientId()
+        updateThread { it.copy(slackThreadDraft = "", slackThreadBroadcast = false) }
+        viewModelScope.launch {
+            val sent = withContext(io) {
+                repository.sendTextMessage(
+                    chat = thread.chat,
+                    text = text,
+                    replyToId = null,
+                    threadTs = rootId,
+                    replyBroadcast = broadcast,
+                    clientId = clientId,
+                )
+            }
+            sent.onFailure { showThreadNotice(it.userMessage()) }
+            refreshOpenThread()
+            reloadCache()
+        }
+    }
+
+    fun onOpenMessageActions(message: MessageItem) = updateThread { it.copy(actionsFor = message) }
+
+    fun onDismissMessageActions() = updateThread { it.copy(actionsFor = null) }
+
+    fun onOpenReactionPicker(message: MessageItem) = updateThread {
+        it.copy(actionsFor = null, reactionPickerFor = message)
+    }
+
+    fun onDismissReactionPicker() = updateThread { it.copy(reactionPickerFor = null) }
+
+    fun onDeleteMessage(message: MessageItem) {
+        val thread = mutableState.value.thread ?: return
+        updateThread { it.copy(actionsFor = null) }
+        viewModelScope.launch {
+            val res = withContext(io) { repository.deleteMessage(thread.chat, message.msgId) }
+            res.onFailure { showThreadNotice(it.userMessage()) }
+            refreshOpenThread()
+        }
+    }
+
+    fun onCopySlackPermalink(message: MessageItem, onLinkReady: (String) -> Unit) {
+        val thread = mutableState.value.thread ?: return
+        updateThread { it.copy(actionsFor = null) }
+        viewModelScope.launch {
+            val res = withContext(io) { repository.fetchSlackPermalink(thread.chat, message.msgId) }
+            res.onSuccess { url ->
+                onLinkReady(url)
+                showThreadNotice("Copied Slack permalink")
+            }.onFailure { showThreadNotice(it.userMessage()) }
+        }
+    }
+
+    fun onHibernateOpenChat(chat: ChatItem, preset: HibernatePreset) {
+        mutableState.update { it.copy(thread = null) }
+        onHibernate(chat, preset)
+    }
+
+    fun onArchiveOpenChat(chat: ChatItem) {
+        mutableState.update { it.copy(thread = null) }
+        onSwipeArchive(chat)
+    }
+
+    fun onShowThreadNotice(message: String) = showThreadNotice(message)
+
+    fun onThreadNoticeShown(notice: Notice) = updateThread {
+        if (it.notice == notice) it.copy(notice = null) else it
+    }
+
+    private suspend fun refreshOpenThread() {
+        val thread = mutableState.value.thread ?: return
+        val loaded = withContext(io) { repository.loadMessages(thread.chat, MESSAGE_PAGE_LIMIT) }
+        loaded.onSuccess { messages ->
+            updateThreadIf(thread.chat.key) { it.copy(messages = messages, loading = false, nowUnix = clock()) }
+        }
+    }
+
+    private fun showThreadNotice(message: String) {
+        val notice = Notice(message, nextSerial())
+        updateThread { it.copy(notice = notice) }
+    }
+
+    private fun updateThread(transform: (ThreadUiState) -> ThreadUiState) {
+        mutableState.update { state -> state.thread?.let { state.copy(thread = transform(it)) } ?: state }
+    }
+
+    private fun updateThreadIf(chatKey: String, transform: (ThreadUiState) -> ThreadUiState) {
+        mutableState.update { state ->
+            val current = state.thread
+            if (current != null && current.chat.key == chatKey) state.copy(thread = transform(current)) else state
+        }
+    }
+
     private fun archive(chat: ChatItem, archived: Boolean) {
         viewModelScope.launch {
             val result = withContext(io) { repository.archive(chat, archived) }
@@ -359,6 +627,7 @@ class PostboxViewModel(
 
     companion object {
         const val SEARCH_LIMIT = 50
+        const val MESSAGE_PAGE_LIMIT = 80
     }
 }
 

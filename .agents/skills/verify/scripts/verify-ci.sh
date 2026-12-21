@@ -118,7 +118,11 @@ for png in \
   chat-actions-sheet.png \
   workspace-hibernate-sheet.png \
   hibernated-wake-now.png \
-  search-fts-results.png
+  search-fts-results.png \
+  chat-thread-whatsapp.png \
+  chat-thread-slack.png \
+  slack-thread-sheet.png \
+  message-actions-sheet.png
 do
   require_nonempty "reports/postbox-m1/${png}" -path "*/reports/postbox-m1/${png}"
 done

@@ -83,9 +83,9 @@ fun InboxChatRow(
 ) {
     when (context.tab) {
         InboxTab.Inbox, InboxTab.Accounts -> SwipeArchiveRow(chat, onArchive = actions.onSwipeArchive) {
-            ChatRowBody(chat, context, avatar, onLongPress = actions.onOpenActions)
+            ChatRowBody(chat, context, avatar, onClick = actions.onOpenChat, onLongPress = actions.onOpenActions)
         }
-        InboxTab.Hibernated -> ChatRowBody(chat, context, avatar, onLongPress = actions.onOpenActions) {
+        InboxTab.Hibernated -> ChatRowBody(chat, context, avatar, onClick = actions.onOpenChat, onLongPress = actions.onOpenActions) {
             FilledTonalButton(
                 onClick = { actions.onWakeNow(chat) },
                 contentPadding = PaddingValues(horizontal = 12.dp),
@@ -96,7 +96,7 @@ fun InboxChatRow(
                 Text("Wake now", style = MaterialTheme.typography.labelMedium)
             }
         }
-        InboxTab.Archived -> ChatRowBody(chat, context, avatar, onLongPress = null) {
+        InboxTab.Archived -> ChatRowBody(chat, context, avatar, onClick = actions.onOpenChat, onLongPress = null) {
             OutlinedButton(
                 onClick = { actions.onUnarchive(chat) },
                 contentPadding = PaddingValues(horizontal = 12.dp),
@@ -160,6 +160,7 @@ private fun ChatRowBody(
     chat: ChatItem,
     context: RowContext,
     avatar: ByteArray?,
+    onClick: (ChatItem) -> Unit,
     onLongPress: ((ChatItem) -> Unit)?,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -174,7 +175,7 @@ private fun ChatRowBody(
                 onClickLabel = "Open chat",
                 onLongClickLabel = if (onLongPress != null) "Chat actions" else null,
                 onLongClick = onLongPress?.let { open -> { open(chat) } },
-                onClick = {},
+                onClick = { onClick(chat) },
             )
             .padding(horizontal = 16.dp, vertical = 10.dp)
             .testTag(InboxTags.chatRow(chat)),

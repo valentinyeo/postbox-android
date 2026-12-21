@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
+description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), chat threads (WhatsApp bubbles, quoted replies, reactions, Slack flat rows, Slack thread sheet with broadcast toggle, message actions sheet, floating pill composer), SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
 ---
 
 # Verify a Postbox Android build
@@ -19,7 +19,7 @@ A check run that is not completed and successful, or a missing required file, fa
 
 ## 2. Rust FFI tests
 
-Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs`. They cover Hub URL and token validation, the SQLite store round trip, the archive toggle and WhatsApp archive fallback, archive forever, pins and hibernation surviving a Hub resync, chat and workspace hibernation with wake times, the 16-pin cap, unread and account views, FTS search, drafts, the SSE cursor rules (resume with `Last-Event-ID`, never move backwards, Reset forces a full resync), avatar Ready, Pending and Missing without sleeping, and SMS hiding.
+Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs`. They cover Hub URL and token validation, the SQLite store round trip, the archive toggle and WhatsApp archive fallback, archive forever, pins and hibernation surviving a Hub resync, chat and workspace hibernation with wake times, the 16-pin cap, unread and account views, FTS search, drafts, quoted reply WhatsApp prefix resolution and `>` quote stripping, outbox `client_id` idempotency and draft clearing on send, Slack `remove: true` versus single-reaction empty-emoji clearing, delete message, mark chat read, Slack permalinks, the SSE cursor rules (resume with `Last-Event-ID`, never move backwards, Reset forces a full resync), avatar Ready, Pending and Missing without sleeping, and SMS hiding.
 
 Confirm the `postbox-ffi-android` artifact holds `jniLibs/arm64-v8a/libpostbox_ffi.so`, `jniLibs/x86_64/libpostbox_ffi.so` and `kotlin/dev/postbox/android/ffi/postbox_ffi.kt`.
 
@@ -31,11 +31,12 @@ The JUnit XML sits in the test reports artifact under these paths:
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxThemeContrastTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.HubConfigValidatorTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxUiScreenshotTest.xml
+app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.ChatThreadScreenTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.InboxTriageViewModelTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.LiveSyncTest.xml
 ```
 
-Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
+Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `ChatThreadScreenTest` drives WhatsApp bubbles, quoted reply cards, reactions, the floating pill composer with reply banner, draft restore and clear on send, failed-message resend, Slack flat rows, the Slack thread sheet with broadcast toggle, and the message actions + emoji picker sheets. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
 
 ## 4. Look at every screenshot
 
@@ -54,6 +55,10 @@ app/build/reports/postbox-m1/chat-actions-sheet.png
 app/build/reports/postbox-m1/workspace-hibernate-sheet.png
 app/build/reports/postbox-m1/hibernated-wake-now.png
 app/build/reports/postbox-m1/search-fts-results.png
+app/build/reports/postbox-m1/chat-thread-whatsapp.png
+app/build/reports/postbox-m1/chat-thread-slack.png
+app/build/reports/postbox-m1/slack-thread-sheet.png
+app/build/reports/postbox-m1/message-actions-sheet.png
 app/build/reports/postbox-m1/*.txt
 ```
 
@@ -70,6 +75,10 @@ Open each PNG with the Read tool and check it by eye:
 - Workspace sheet: "Hibernate Acme Workspace" with the same three presets.
 - Hibernated tab: title "Hibernated", Alex with a "Wakes today 12:00" badge above Dana Customer with "Wakes Mon 09:00", each with a "Wake now" button.
 - Search: a search field holding "invoice", a "Chats" group with Dana Customer and #launch-plan, then a "Messages (SQLite FTS)" group with three snippets where "invoice" is highlighted. No SMS result.
+- Chat thread (WhatsApp): top bar with back arrow, Dana Customer avatar + WhatsApp badge, "WhatsApp · Business" subtitle, Hibernate and Archive icons; Yesterday and Today date separators; incoming and outgoing bubbles with inline highlighted link, inset quoted reply card with stripped `>` prefix, `✓✓` read checkmarks, reaction pills, detachable "Replying to Dana Customer" banner above the floating pill composer (`+`, text field, mic, send).
+- Chat thread (Slack): top bar with `#` avatar + Slack badge, "#design-review" title and "Slack · Acme" subtitle; flat Slack-style rows with square-rounded sender avatars, bold sender names, timestamps, inline link, reaction pills, and the clickable "2 replies · Last reply 09:30 ›" thread pill.
+- Slack thread sheet: full-height Thread sheet for `#design-review` showing the root message, "2 replies" divider, thread replies, checked "Also send to #design-review" broadcast toggle, and thread pill composer.
+- Message actions sheet: quick emoji reaction row with `+`, then Reply in thread, React, Copy text, Copy link, Copy Slack permalink, and destructive Delete for everyone.
 
 Every `.txt` note must contain only `PASS` lines.
 

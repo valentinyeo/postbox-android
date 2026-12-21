@@ -1,16 +1,25 @@
 mod avatar;
 mod local;
 mod sse;
+mod thread;
 
 use avatar::AvatarCache;
 use local::LocalFlags;
 use postbox_core::archive::{ArchiveEntry, archive_baseline};
+use postbox_core::deep_link::build_slack_permalink;
 use postbox_core::hibernate::{HibernateRule, HibernateTarget};
+use postbox_core::outbox::{
+    OutboxPhase, OutboxRecord, SendOutcome, classify_http_outcome, generate_client_id,
+    is_valid_client_id,
+};
+use postbox_core::threads::can_broadcast;
 use postbox_core::views::compare_combined_inbox;
-use postbox_core::{Account, Chat, ChatKey, Draft, Message, Provider, ViewTab};
-use postbox_hub::{ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubClient, MAX_ROWS};
-use postbox_store::{SearchHit, Store, StoreError};
-use std::collections::BTreeMap;
+use postbox_core::{Account, Chat, ChatKey, Draft, Message, Provider, ReadStatus, ViewTab};
+use postbox_hub::{
+    ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubClient, HubError, MAX_ROWS,
+};
+use postbox_store::{MessageCursor, SearchHit, Store, StoreError};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -155,6 +164,50 @@ pub struct FfiSyncBatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiReaction {
+    pub emoji: String,
+    pub count: u32,
+    pub from_me: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQuotedReply {
+    pub msg_id: String,
+    pub sender_name: Option<String>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMessage {
+    pub provider: String,
+    pub account_id: String,
+    pub chat_id: String,
+    pub msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub from_me: bool,
+    pub ts: String,
+    pub body: String,
+    pub reply_to_id: Option<String>,
+    pub reply_broadcast: bool,
+    pub quoted: Option<FfiQuotedReply>,
+    pub media_kind: Option<String>,
+    pub filename: Option<String>,
+    pub reactions: Vec<FfiReaction>,
+    pub read_status: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSendResult {
+    pub client_id: String,
+    pub msg_id: String,
+    pub ts: String,
+    pub status: String,
+    pub message: FfiMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HubProbeSummary {
     pub normalized_url: String,
     pub account_count: u32,
@@ -171,6 +224,7 @@ struct SyncCounts {
 pub struct PostboxEngine {
     store: Mutex<Store>,
     hub: Mutex<Option<HubClient>>,
+    confirmed_sends: Mutex<HashMap<String, FfiSendResult>>,
     avatars: AvatarCache,
     runtime: tokio::runtime::Runtime,
 }
@@ -181,12 +235,15 @@ impl PostboxEngine {
     pub fn new(db_path: String) -> Result<Arc<Self>, PostboxFfiError> {
         install_crypto_provider();
         let path = storage_path(&db_path);
-        let store = Mutex::new(open_store(path)?);
+        let mut store = open_store(path)?;
+        let _ = store.recover_uncertain_on_startup()?;
+        let store = Mutex::new(store);
         let avatars = AvatarCache::new(path);
         let runtime = build_runtime()?;
         Ok(Arc::new(Self {
             store,
             hub: Mutex::new(None),
+            confirmed_sends: Mutex::new(HashMap::new()),
             avatars,
             runtime,
         }))
@@ -434,6 +491,231 @@ impl PostboxEngine {
         }
     }
 
+    pub fn load_messages(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        limit: u32,
+        before_id: Option<String>,
+    ) -> Result<Vec<FfiMessage>, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let limit = usize::try_from(limit.clamp(1, 500)).unwrap_or(1);
+        let (cursor, hub_before, is_group) = self.message_page_context(&key, before_id)?;
+        if let Some(client) = self.lock_hub()?.clone() {
+            let page = client.fetch_messages(&key.id, limit, hub_before.as_deref());
+            if let Ok(fetched) = self.block(page) {
+                let mut rows = Vec::with_capacity(fetched.len());
+                for item in &fetched {
+                    if postbox_hub::is_real_message(item) {
+                        rows.push(item.to_core_message(&key, is_group));
+                    }
+                }
+                if !rows.is_empty() {
+                    let mut store = self.lock_store()?;
+                    store.upsert_messages_batch(&rows)?;
+                }
+            }
+        }
+        let store = self.lock_store()?;
+        let messages = store.list_messages(&key, limit, cursor.as_ref())?;
+        drop(store);
+        Ok(thread::to_ffi_messages(&messages))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_text_message(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        thread_ts: Option<String>,
+        reply_broadcast: bool,
+        client_id: String,
+    ) -> Result<FfiSendResult, PostboxFfiError> {
+        let client_id = client_id.trim().to_owned();
+        if let Some(cached) = self.lock_confirmed()?.get(&client_id).cloned() {
+            return Ok(cached);
+        }
+        let key = chat_key(&provider, account_id, chat_id)?;
+        if !is_valid_client_id(&client_id) {
+            return Err(internal("invalid client_id"));
+        }
+        postbox_hub::valid_text(&text)?;
+        if text.trim().is_empty() {
+            return Err(internal("message text cannot be empty"));
+        }
+        let thread_target = thread_ts.filter(|id| !id.is_empty());
+        let reply_target = thread_target.or_else(|| reply_to_id.filter(|id| !id.is_empty()));
+        if reply_broadcast && !can_broadcast(key.provider, reply_target.as_deref(), false) {
+            return Err(internal("reply_broadcast requires a Slack thread target"));
+        }
+        let now_ms = unix_now_ms();
+        let now_iso = thread::format_utc_iso(unix_now());
+        let optimistic = optimistic_message(
+            &key,
+            &client_id,
+            &now_iso,
+            &text,
+            reply_target.clone(),
+            reply_broadcast,
+        );
+        let claimed = self.prepare_outbox_send(
+            &key,
+            &client_id,
+            &text,
+            reply_target.clone(),
+            reply_broadcast,
+            now_ms,
+            &optimistic,
+        )?;
+        let Some(client) = self.lock_hub()?.clone() else {
+            let reason = HUB_NOT_CONNECTED;
+            self.record_send_failure(&key, &client_id, claimed, &optimistic, 0, reason)?;
+            return Err(hub_missing());
+        };
+        let send = client.send_text(
+            &key.id,
+            &text,
+            reply_target.as_deref(),
+            reply_broadcast,
+            &client_id,
+        );
+        match self.block(send) {
+            Ok(reply) => {
+                let final_id = if reply.msg_id.is_empty() {
+                    client_id.clone()
+                } else {
+                    reply.msg_id.clone()
+                };
+                let final_ts = if reply.ts.is_empty() {
+                    now_iso
+                } else {
+                    reply.ts.clone()
+                };
+                let mut confirmed = optimistic;
+                confirmed.msg_id = final_id.clone();
+                confirmed.ts = final_ts.clone();
+                confirmed.read_status = ReadStatus::Sent;
+                let message = self.finish_outbox_send(
+                    &key,
+                    &client_id,
+                    claimed,
+                    &confirmed,
+                    &final_ts,
+                    &text,
+                )?;
+                let result = FfiSendResult {
+                    client_id: client_id.clone(),
+                    msg_id: final_id,
+                    ts: final_ts,
+                    status: reply.status,
+                    message,
+                };
+                self.lock_confirmed()?.insert(client_id, result.clone());
+                Ok(result)
+            }
+            Err(err) => {
+                let status = match &err {
+                    HubError::HttpStatus { status, .. } => *status,
+                    _ => 0,
+                };
+                let detail = err.to_string();
+                self.record_send_failure(&key, &client_id, claimed, &optimistic, status, &detail)?;
+                Err(PostboxFfiError::from(err))
+            }
+        }
+    }
+
+    pub fn react_to_message(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        msg_id: String,
+        emoji: String,
+        remove: bool,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let client = self.require_hub()?;
+        let (wire_emoji, wire_remove) = thread::reaction_wire_args(key.provider, &emoji, remove);
+        let client_id = new_client_id()?;
+        let req = client.react_with_remove(&key.id, &msg_id, &wire_emoji, wire_remove, &client_id);
+        self.block(req)?;
+        let mut store = self.lock_store()?;
+        if let Some(mut msg) = store.get_message(&key, &msg_id)? {
+            thread::apply_local_reaction(&mut msg.reactions, key.provider, &emoji, remove);
+            store.upsert_message(&msg)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_message(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        msg_id: String,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let client = self.require_hub()?;
+        let client_id = new_client_id()?;
+        self.block(client.delete_message(&key.id, &msg_id, &client_id))?;
+        let mut store = self.lock_store()?;
+        if let Some(mut msg) = store.get_message(&key, &msg_id)? {
+            msg.deleted = true;
+            msg.body.clear();
+            msg.reactions.clear();
+            store.upsert_message(&msg)?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_chat_read(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        latest_msg_id: Option<String>,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let msg_id = {
+            let store = self.lock_store()?;
+            if let Some(mut chat) = store.get_chat(&key)? {
+                chat.unread_count = 0;
+                store.upsert_chat(&chat, unix_now())?;
+            }
+            resolve_mark_read_id(&store, &key, latest_msg_id)?
+        };
+        if let Some(client) = self.lock_hub()?.clone() {
+            self.block(client.mark_read(&key.id, &msg_id))?;
+        }
+        Ok(())
+    }
+
+    pub fn fetch_slack_permalink(
+        &self,
+        account_id: String,
+        channel_id: String,
+        msg_ts: String,
+    ) -> Result<String, PostboxFfiError> {
+        let chat_id = if channel_id.starts_with("slack:") {
+            channel_id
+        } else {
+            format!("slack:{account_id}:{channel_id}")
+        };
+        let key = ChatKey::new(Provider::Slack, account_id, chat_id);
+        let store = self.lock_store()?;
+        let workspace_url = store.get_account_workspace_url(Provider::Slack, &key.account)?;
+        let cached = store.get_message(&key, &msg_ts)?;
+        drop(store);
+        let thread_root = cached.as_ref().and_then(|msg| msg.reply_to_id.as_deref());
+        let link = build_slack_permalink(&key, &msg_ts, thread_root, workspace_url.as_deref());
+        link.ok_or_else(|| internal("no Slack permalink available for this message"))
+    }
+
     pub fn core_version(&self) -> String {
         let ffi = env!("CARGO_PKG_VERSION");
         format!("postbox-ffi {ffi} (postbox-rs {POSTBOX_RS_REV})")
@@ -447,6 +729,142 @@ impl PostboxEngine {
 
     fn lock_hub(&self) -> Result<MutexGuard<'_, Option<HubClient>>, PostboxFfiError> {
         self.hub.lock().map_err(poison_error)
+    }
+
+    fn lock_confirmed(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<String, FfiSendResult>>, PostboxFfiError> {
+        self.confirmed_sends.lock().map_err(poison_error)
+    }
+
+    fn message_page_context(
+        &self,
+        key: &ChatKey,
+        before_id: Option<String>,
+    ) -> Result<(Option<MessageCursor>, Option<String>, bool), PostboxFfiError> {
+        let store = self.lock_store()?;
+        let is_group = store.get_chat(key)?.is_some_and(|chat| chat.is_group);
+        let before = before_id.filter(|id| !id.is_empty());
+        let cursor = match before.as_deref() {
+            Some(id) => match store.get_message(key, id)? {
+                Some(msg) => Some(MessageCursor::from_message(&msg)),
+                None => MessageCursor::parse_hub_before_cursor(id),
+            },
+            None => None,
+        };
+        let hub_before = cursor.as_ref().map(MessageCursor::to_hub_before_cursor);
+        Ok((cursor, hub_before, is_group))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_outbox_send(
+        &self,
+        key: &ChatKey,
+        client_id: &str,
+        text: &str,
+        reply_target: Option<String>,
+        reply_broadcast: bool,
+        now_ms: i64,
+        optimistic: &Message,
+    ) -> Result<Option<u64>, PostboxFfiError> {
+        let mut store = self.lock_store()?;
+        let rec = OutboxRecord::new_text(
+            client_id.to_owned(),
+            key.clone(),
+            text.to_owned(),
+            reply_target,
+            reply_broadcast,
+            now_ms,
+        );
+        match store.get_outbox(client_id)? {
+            None => store.enqueue_outbox(&rec)?,
+            Some(existing) if existing.phase == OutboxPhase::Uncertain => {
+                return Err(internal("send is already in flight"));
+            }
+            Some(existing) if existing.phase == OutboxPhase::Held => {
+                store.discard_outbox(client_id)?;
+                store.enqueue_outbox(&rec)?;
+            }
+            Some(_) => {}
+        }
+        store.upsert_message(optimistic)?;
+        store.delete_draft(key)?;
+        let outbox = store.get_outbox(client_id)?;
+        let ready_at = outbox.map_or(now_ms, |r| r.not_before_ms);
+        let claim_at = now_ms.max(ready_at);
+        let next = store.next_ready_outbox(claim_at)?;
+        let serial = if next.is_some_and(|r| r.client_id == client_id) {
+            let claimed = store.claim_next_ready_outbox(claim_at)?;
+            let matched = claimed.filter(|r| r.client_id == client_id);
+            matched.map(|r| r.attempt_serial)
+        } else {
+            None
+        };
+        Ok(serial)
+    }
+
+    fn finish_outbox_send(
+        &self,
+        key: &ChatKey,
+        client_id: &str,
+        claimed_serial: Option<u64>,
+        confirmed: &Message,
+        final_ts: &str,
+        text: &str,
+    ) -> Result<FfiMessage, PostboxFfiError> {
+        let mut store = self.lock_store()?;
+        store.replace_optimistic_message(key, client_id, confirmed)?;
+        if let Some(serial) = claimed_serial {
+            store.acknowledge_outbox(client_id, serial)?;
+        } else {
+            store.discard_outbox(client_id)?;
+        }
+        store.delete_draft(key)?;
+        if let Some(mut chat) = store.get_chat(key)? {
+            chat.last_msg_ts = final_ts.to_owned();
+            chat.last_msg_preview = text.to_owned();
+            store.upsert_chat(&chat, unix_now())?;
+        }
+        let recent = store.list_messages(key, MESSAGE_PAGE, None)?;
+        drop(store);
+        let shaped = thread::to_ffi_messages(&recent);
+        let found = shaped.into_iter().find(|m| m.msg_id == confirmed.msg_id);
+        let fallback = || {
+            let one = std::slice::from_ref(confirmed);
+            thread::to_ffi_messages(one).into_iter().next().unwrap()
+        };
+        Ok(found.unwrap_or_else(fallback))
+    }
+
+    fn record_send_failure(
+        &self,
+        key: &ChatKey,
+        client_id: &str,
+        claimed_serial: Option<u64>,
+        optimistic: &Message,
+        http_status: u16,
+        detail: &str,
+    ) -> Result<(), PostboxFfiError> {
+        let classified = classify_http_outcome(key.provider, false, http_status, false, detail);
+        let reason = classified.reason.as_deref().unwrap_or(detail);
+        let mut store = self.lock_store()?;
+        if let Some(serial) = claimed_serial {
+            if classified.outcome == SendOutcome::Held {
+                store.mark_outbox_held(client_id, serial, classified.ambiguous, reason)?;
+            } else {
+                store.mark_outbox_retryable(
+                    client_id,
+                    serial,
+                    classified.ambiguous,
+                    reason,
+                    unix_now_ms(),
+                )?;
+            }
+        }
+        let mut failed = optimistic.clone();
+        failed.read_status = ReadStatus::Failed;
+        store.upsert_message(&failed)?;
+        Ok(())
     }
 
     fn require_hub(&self) -> Result<HubClient, PostboxFfiError> {
@@ -512,6 +930,12 @@ impl PostboxEngine {
         store.upsert_chats_batch(&chats, unix_now())?;
         for account in accounts.values() {
             store.upsert_account(account)?;
+        }
+        for hub_chat in hub_chats {
+            let team_url = hub_chat.team_url.trim();
+            if hub_chat.provider == Provider::Slack && !team_url.is_empty() {
+                store.set_account_workspace_url(Provider::Slack, &hub_chat.view_account, team_url)?;
+            }
         }
         Ok(SyncCounts {
             accounts: saturating_u32(accounts.len()),
@@ -882,10 +1306,61 @@ fn unix_now() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
+fn unix_now_ms() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let millis = now.map(|elapsed| elapsed.as_millis()).unwrap_or(0);
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+fn new_client_id() -> Result<String, PostboxFfiError> {
+    generate_client_id().map_err(|err| internal(&err.to_string()))
+}
+
+fn optimistic_message(
+    key: &ChatKey,
+    client_id: &str,
+    ts: &str,
+    text: &str,
+    reply_to_id: Option<String>,
+    reply_broadcast: bool,
+) -> Message {
+    Message {
+        chat: key.clone(),
+        msg_id: client_id.to_owned(),
+        sender_id: "me".to_owned(),
+        sender_name: "You".to_owned(),
+        from_me: true,
+        ts: ts.to_owned(),
+        body: text.to_owned(),
+        reply_to_id,
+        reply_broadcast,
+        media_kind: None,
+        mime_type: None,
+        filename: None,
+        file_size: None,
+        reactions: Vec::new(),
+        read_status: ReadStatus::Sending,
+        deleted: false,
+    }
+}
+
+fn resolve_mark_read_id(
+    store: &Store,
+    key: &ChatKey,
+    latest_msg_id: Option<String>,
+) -> Result<String, PostboxFfiError> {
+    if let Some(id) = latest_msg_id.filter(|id| !id.is_empty()) {
+        return Ok(id);
+    }
+    let recent = store.list_messages(key, MESSAGE_PAGE, None)?;
+    let mut iter = recent.iter().rev();
+    let incoming = iter.find(|msg| !msg.from_me && !msg.deleted);
+    Ok(incoming.map(|msg| msg.msg_id.clone()).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use postbox_core::ReadStatus;
     use postbox_hub::SseEvent;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1098,7 +1573,48 @@ mod tests {
                 _ => break,
             }
         }
-        String::from_utf8_lossy(&head).into_owned()
+        let head_str = String::from_utf8_lossy(&head).into_owned();
+        let length = content_length(&head_str);
+        if length == 0 {
+            return head_str;
+        }
+        let mut body = vec![0_u8; length];
+        if stream.read_exact(&mut body).is_ok() {
+            let body_str = String::from_utf8_lossy(&body);
+            return format!("{head_str}{body_str}");
+        }
+        head_str
+    }
+
+    fn content_length(head: &str) -> usize {
+        for line in head.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("content-length:") {
+                return rest.trim().parse().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    fn serve_dynamic<F>(handler: F) -> (String, Requests)
+    where
+        F: Fn(&str, usize) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Requests = Arc::default();
+        let log = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let mut index = 0usize;
+            for mut stream in listener.incoming().flatten() {
+                let req = read_head(&mut stream);
+                let response = handler(&req, index);
+                index += 1;
+                log.lock().unwrap().push(req);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, requests)
     }
 
     fn respond(routes: &[(&str, String)], head: &str) -> String {
@@ -1615,5 +2131,255 @@ mod tests {
         let version = engine().core_version();
         assert!(version.starts_with("postbox-ffi "));
         assert!(version.contains(POSTBOX_RS_REV));
+    }
+
+    #[test]
+    fn quoted_reply_resolves_whatsapp_prefixes_and_strips_leading_quote_block() {
+        let engine = synced();
+        let key = ChatKey::new(Provider::Whatsapp, "biz", BIZ);
+        let mut first = message(&key, "business:3A9DD001", "Can you send the invoice?");
+        first.sender_name = "Dana".to_owned();
+        first.ts = "2026-12-01T10:00:00Z".to_owned();
+
+        let quoted_body = "> Can you send the invoice?\n\nSent!";
+        let mut second = message(&key, "personal:3A9DD002", quoted_body);
+        second.sender_name = "You".to_owned();
+        second.from_me = true;
+        second.ts = "2026-12-01T10:01:00Z".to_owned();
+        second.reply_to_id = Some("3A9DD001".to_owned());
+
+        let mut third = message(&key, "3A9DD003", "Got it, thanks");
+        third.sender_name = "Dana".to_owned();
+        third.ts = "2026-12-01T10:02:00Z".to_owned();
+        third.reply_to_id = Some("personal:3A9DD002".to_owned());
+
+        let mut store = engine.lock_store().unwrap();
+        store.upsert_messages_batch(&[first, second, third]).unwrap();
+        drop(store);
+
+        let loaded = engine.load_messages("whatsapp".into(), "biz".into(), BIZ.into(), 50, None);
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[1].body, "Sent!");
+        let q1 = loaded[1].quoted.as_ref().unwrap();
+        assert_eq!(q1.msg_id, "business:3A9DD001");
+        assert_eq!(q1.sender_name.as_deref(), Some("Dana"));
+        assert_eq!(q1.snippet, "Can you send the invoice?");
+
+        let q2 = loaded[2].quoted.as_ref().unwrap();
+        assert_eq!(q2.msg_id, "personal:3A9DD002");
+        assert_eq!(q2.sender_name.as_deref(), Some("You"));
+        assert_eq!(q2.snippet, "Sent!");
+    }
+
+    #[test]
+    fn send_text_message_is_idempotent_by_client_id_and_clears_draft() {
+        let send_attempts = Arc::new(Mutex::new(0usize));
+        let attempts_ref = Arc::clone(&send_attempts);
+        let (url, requests) = serve_dynamic(move |req, _| {
+            if req.contains("GET /v1/wazig/chats") {
+                return http("200 OK", "application/json", "[]");
+            }
+            if req.contains("POST /v1/wazig/send") {
+                let mut count = attempts_ref.lock().unwrap();
+                *count += 1;
+                if *count == 1 {
+                    return http("500 Internal Server Error", "text/plain", "boom");
+                }
+                let body = concat!(
+                    r#"{"client_id":"0123456789abcdef0123456789abcdef","#,
+                    r#""msg_id":"srv-99","ts":"2026-12-02T10:05:00Z","status":"sent"}"#,
+                );
+                return http("200 OK", "application/json", body);
+            }
+            http("404 Not Found", "text/plain", "")
+        });
+
+        let engine = engine();
+        let summary = engine.connect_and_sync_chats(url, TOKEN.to_owned());
+        summary.unwrap();
+        engine.apply_hub_chats(&fixture()).unwrap();
+        save_draft(&engine, TELEGRAM, "draft before send");
+        assert_eq!(load_draft(&engine, TELEGRAM), "draft before send");
+
+        let cid = "0123456789abcdef0123456789abcdef".to_owned();
+        let failed = engine.send_text_message(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "Hello world".into(),
+            None,
+            None,
+            false,
+            cid.clone(),
+        );
+        assert!(matches!(failed, Err(PostboxFfiError::HubError(_))));
+        assert_eq!(load_draft(&engine, TELEGRAM), "");
+
+        let retry = engine.send_text_message(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "Hello world".into(),
+            None,
+            None,
+            false,
+            cid.clone(),
+        );
+        let retry = retry.unwrap();
+        assert_eq!(retry.msg_id, "srv-99");
+        assert_eq!(retry.client_id, cid);
+        assert_eq!(retry.message.read_status, "sent");
+
+        let duplicate = engine.send_text_message(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "Hello world".into(),
+            None,
+            None,
+            false,
+            cid.clone(),
+        );
+        let duplicate = duplicate.unwrap();
+        assert_eq!(duplicate.msg_id, "srv-99");
+
+        let sends = requested(&requests, "POST /v1/wazig/send");
+        assert_eq!(sends.len(), 2);
+        assert!(sends[0].contains(&cid));
+        assert!(sends[1].contains(&cid));
+
+        let (p, a) = ("telegram".into(), "telegram".into());
+        let loaded = engine.load_messages(p, a, TELEGRAM.into(), 20, None);
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].msg_id, "srv-99");
+    }
+
+    #[test]
+    fn slack_and_whatsapp_reactions_use_provider_removal_semantics() {
+        let ok = http("200 OK", "application/json", r#"{"ok":true}"#);
+        let routes = vec![empty_chats(), ("POST /v1/wazig/react", ok)];
+        let (engine, requests) = connected(routes);
+        engine.apply_hub_chats(&fixture()).unwrap();
+
+        let slack_key = ChatKey::new(Provider::Slack, "T001", SLACK);
+        let wa_key = ChatKey::new(Provider::Whatsapp, "biz", BIZ);
+        let rows = [
+            message(&slack_key, "1700000000.123456", "Slack post"),
+            message(&wa_key, "wa-1", "WA msg"),
+        ];
+        let mut store = engine.lock_store().unwrap();
+        store.upsert_messages_batch(&rows).unwrap();
+        drop(store);
+
+        let r1 = engine.react_to_message(
+            "slack".into(),
+            "T001".into(),
+            SLACK.into(),
+            "1700000000.123456".into(),
+            "👍".into(),
+            false,
+        );
+        r1.unwrap();
+        let r2 = engine.react_to_message(
+            "slack".into(),
+            "T001".into(),
+            SLACK.into(),
+            "1700000000.123456".into(),
+            "👍".into(),
+            true,
+        );
+        r2.unwrap();
+        let r3 = engine.react_to_message(
+            "whatsapp".into(),
+            "biz".into(),
+            BIZ.into(),
+            "wa-1".into(),
+            "❤️".into(),
+            false,
+        );
+        r3.unwrap();
+        let r4 = engine.react_to_message(
+            "whatsapp".into(),
+            "biz".into(),
+            BIZ.into(),
+            "wa-1".into(),
+            "❤️".into(),
+            true,
+        );
+        r4.unwrap();
+
+        let reacts = requested(&requests, "POST /v1/wazig/react");
+        assert_eq!(reacts.len(), 4);
+        assert!(reacts[0].contains("\"emoji\":\"👍\""));
+        assert!(!reacts[0].contains("\"remove\""));
+        assert!(reacts[1].contains("\"emoji\":\"👍\""));
+        assert!(reacts[1].contains("\"remove\":true"));
+        assert!(reacts[2].contains("\"emoji\":\"❤️\""));
+        assert!(!reacts[2].contains("\"remove\""));
+        assert!(reacts[3].contains("\"emoji\":\"\""));
+        assert!(!reacts[3].contains("\"remove\""));
+
+        let (p, a) = ("slack".into(), "T001".into());
+        let slack_msgs = engine.load_messages(p, a, SLACK.into(), 20, None);
+        let slack_msgs = slack_msgs.unwrap();
+        assert!(slack_msgs[0].reactions.is_empty());
+        let wa_msgs = engine.load_messages("whatsapp".into(), "biz".into(), BIZ.into(), 20, None);
+        let wa_msgs = wa_msgs.unwrap();
+        assert!(wa_msgs[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn delete_message_mark_chat_read_and_slack_permalink_round_trip() {
+        let ok = http("200 OK", "application/json", r#"{"ok":true}"#);
+        let routes = vec![
+            empty_chats(),
+            ("POST /v1/wazig/delete", ok.clone()),
+            ("POST /v1/wazig/mark-read", ok),
+        ];
+        let (engine, requests) = connected(routes);
+        let mut chats = fixture();
+        chats[2].team_url = "https://acme.slack.com".to_owned();
+        engine.apply_hub_chats(&chats).unwrap();
+
+        let slack_key = ChatKey::new(Provider::Slack, "T001", SLACK);
+        let root = message(&slack_key, "1700000000.123456", "Root post");
+        let mut reply = message(&slack_key, "1700000005.654321", "Thread reply");
+        reply.reply_to_id = Some("1700000000.123456".to_owned());
+        let mut store = engine.lock_store().unwrap();
+        store.upsert_messages_batch(&[root, reply]).unwrap();
+        drop(store);
+
+        let root_ts = "1700000000.123456".into();
+        let root_link = engine.fetch_slack_permalink("T001".into(), "C1".into(), root_ts);
+        let root_link = root_link.unwrap();
+        assert_eq!(root_link, "https://acme.slack.com/archives/C1/p1700000000123456");
+        let reply_ts = "1700000005.654321".into();
+        let reply_link = engine.fetch_slack_permalink("T001".into(), SLACK.into(), reply_ts);
+        let reply_link = reply_link.unwrap();
+        let expected_reply = concat!(
+            "https://acme.slack.com/archives/C1/p1700000005654321",
+            "?thread_ts=1700000000.123456&cid=C1",
+        );
+        assert_eq!(reply_link, expected_reply);
+
+        let marked = engine.mark_chat_read("slack".into(), "T001".into(), SLACK.into(), None);
+        marked.unwrap();
+        assert_eq!(find(&inbox(&engine), SLACK).unread_count, 0);
+        assert_eq!(requested(&requests, "POST /v1/wazig/mark-read").len(), 1);
+
+        let deleted = engine.delete_message(
+            "slack".into(),
+            "T001".into(),
+            SLACK.into(),
+            "1700000005.654321".into(),
+        );
+        deleted.unwrap();
+        let msgs = engine.load_messages("slack".into(), "T001".into(), SLACK.into(), 20, None);
+        let msgs = msgs.unwrap();
+        let found = msgs.iter().find(|m| m.msg_id == "1700000005.654321");
+        assert!(found.unwrap().deleted);
+        assert_eq!(requested(&requests, "POST /v1/wazig/delete").len(), 1);
     }
 }
