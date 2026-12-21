@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), chat threads (WhatsApp bubbles, quoted replies, reactions, Slack flat rows, Slack thread sheet with broadcast toggle, message actions sheet, floating pill composer), SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
+description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), chat threads (WhatsApp bubbles, quoted replies, reactions, Slack flat rows, Slack thread sheet with broadcast toggle, message actions sheet, floating pill composer), multi-attachment media grids, MediaLightbox, Telegram 502/410 error cards, native Ogg Opus voice notes with speed toggle and transcript expansion, Hub transcription and dictation, SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
 ---
 
 # Verify a Postbox Android build
@@ -19,7 +19,7 @@ A check run that is not completed and successful, or a missing required file, fa
 
 ## 2. Rust FFI tests
 
-Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs`. They cover Hub URL and token validation, the SQLite store round trip, the archive toggle and WhatsApp archive fallback, archive forever, pins and hibernation surviving a Hub resync, chat and workspace hibernation with wake times, the 16-pin cap, unread and account views, FTS search, drafts, quoted reply WhatsApp prefix resolution and `>` quote stripping, outbox `client_id` idempotency and draft clearing on send, Slack `remove: true` versus single-reaction empty-emoji clearing, delete message, mark chat read, Slack permalinks, the SSE cursor rules (resume with `Last-Event-ID`, never move backwards, Reset forces a full resync), avatar Ready, Pending and Missing without sleeping, and SMS hiding.
+Run `gh run view "$run" --log | grep -E "test result|running [0-9]+ tests"` and confirm the `Run Rust unit tests` step reports `test result: ok` with 0 failed. The tests live in `rust/postbox-ffi/src/lib.rs` and `rust/postbox-ffi/src/voice.rs`. They cover Hub URL and token validation, the SQLite store round trip, the archive toggle and WhatsApp archive fallback, archive forever, pins and hibernation surviving a Hub resync, chat and workspace hibernation with wake times, the 16-pin cap, unread and account views, FTS search, drafts, quoted reply WhatsApp prefix resolution and `>` quote stripping, outbox `client_id` idempotency and draft clearing on send, Slack `remove: true` versus single-reaction empty-emoji clearing, delete message, mark chat read, Slack permalinks, the SSE cursor rules (resume with `Last-Event-ID`, never move backwards, Reset forces a full resync), avatar Ready, Pending and Missing without sleeping, SMS hiding, pure-Rust 24 kbps mono 48 kHz Ogg Opus encoding (`OggS`, `OpusHead`, `OpusTags`, page CRCs), multi-attachment `?file=<idx>` media fetch with disk cache, `410 Gone` SQLite persistence, retryable `502` handling, multipart `/v1/wazig/send` with `ptt=true` (`voice.ogg`), and `/v1/wazig/transcribe` (`cohere-transcribe-2.0`, `User-Agent: postbox-android`, rejecting empty / oversized >25 MiB / `.m4a`).
 
 Confirm the `postbox-ffi-android` artifact holds `jniLibs/arm64-v8a/libpostbox_ffi.so`, `jniLibs/x86_64/libpostbox_ffi.so` and `kotlin/dev/postbox/android/ffi/postbox_ffi.kt`.
 
@@ -32,11 +32,12 @@ app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxThemeCo
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.HubConfigValidatorTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.PostboxUiScreenshotTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.ChatThreadScreenTest.xml
+app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.MediaAndVoiceScreenTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.InboxTriageViewModelTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.LiveSyncTest.xml
 ```
 
-Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `ChatThreadScreenTest` drives WhatsApp bubbles, quoted reply cards, reactions, the floating pill composer with reply banner, draft restore and clear on send, failed-message resend, Slack flat rows, the Slack thread sheet with broadcast toggle, and the message actions + emoji picker sheets. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
+Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `ChatThreadScreenTest` drives WhatsApp bubbles, quoted reply cards, reactions, the floating pill composer with reply banner, draft restore and clear on send, failed-message resend, Slack flat rows, the Slack thread sheet with broadcast toggle, and the message actions + emoji picker sheets. `MediaAndVoiceScreenTest` drives multi-attachment image grids with `+N` overflow badge, video/document cards, full-screen `MediaLightbox`, Telegram 502 retryable and 410 Gone non-retryable error cards, voice note `1x -> 1.5x -> 2x` speed toggle, expandable transcript + summary, live recording waveform bar, composer dictation with Settings language selector, and staged attachment sending. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
 
 ## 4. Look at every screenshot
 
@@ -59,6 +60,10 @@ app/build/reports/postbox-m1/chat-thread-whatsapp.png
 app/build/reports/postbox-m1/chat-thread-slack.png
 app/build/reports/postbox-m1/slack-thread-sheet.png
 app/build/reports/postbox-m1/message-actions-sheet.png
+app/build/reports/postbox-m1/chat-media-grid.png
+app/build/reports/postbox-m1/media-lightbox.png
+app/build/reports/postbox-m1/chat-voice-note.png
+app/build/reports/postbox-m1/chat-telegram-media-error.png
 app/build/reports/postbox-m1/*.txt
 ```
 
@@ -79,6 +84,10 @@ Open each PNG with the Read tool and check it by eye:
 - Chat thread (Slack): top bar with `#` avatar + Slack badge, "#design-review" title and "Slack · Acme" subtitle; flat Slack-style rows with square-rounded sender avatars, bold sender names, timestamps, inline link, reaction pills, and the clickable "2 replies · Last reply 09:30 ›" thread pill.
 - Slack thread sheet: full-height Thread sheet for `#design-review` showing the root message, "2 replies" divider, thread replies, checked "Also send to #design-review" broadcast toggle, and thread pill composer.
 - Message actions sheet: quick emoji reaction row with `+`, then Reply in thread, React, Copy text, Copy link, Copy Slack permalink, and destructive Delete for everyone.
+- Media grid: Slack thread showing a 2x2 multi-image grid with `+1` overflow badge on the 4th tile, a video thumbnail card with play icon and `0:24` duration badge, and a document card for `Q4-Design-Spec.pdf`.
+- Media lightbox: full-screen dark overlay showing `hero-screen.png`, `1 / 5` counter, Close, Save to gallery, Share icons, caption bar, and pager dots.
+- Voice note: Telegram thread showing an inline voice card with play/pause button, interactive 32-bar waveform, `2x` speed toggle pill, expanded Transcript section with Summary + transcript text + Copy transcript button, and a live recording waveform bar in the composer.
+- Telegram media error: Telegram thread showing a compact error card reading "Media unavailable on Hub" with `HTTP 502` and a `Retry` button, above a second expired card reading "Media expired" and "410 Gone · Not retryable" with no Retry button.
 
 Every `.txt` note must contain only `PASS` lines.
 

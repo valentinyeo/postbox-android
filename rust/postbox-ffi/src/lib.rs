@@ -2,6 +2,7 @@ mod avatar;
 mod local;
 mod sse;
 mod thread;
+mod voice;
 
 use avatar::AvatarCache;
 use local::LocalFlags;
@@ -16,13 +17,17 @@ use postbox_core::threads::can_broadcast;
 use postbox_core::views::compare_combined_inbox;
 use postbox_core::{Account, Chat, ChatKey, Draft, Message, Provider, ReadStatus, ViewTab};
 use postbox_hub::{
-    ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubClient, HubError, MAX_ROWS,
+    ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubClient, HubError, MAX_FILE_BYTES,
+    MAX_ROWS, SendFileRequest,
 };
-use postbox_store::{MessageCursor, SearchHit, Store, StoreError};
+use postbox_store::{MediaCacheEntry, MessageCursor, SearchHit, Store, StoreError};
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use voice::{HttpMediaOutcome, HubHttpConfig};
 
 uniffi::setup_scaffolding!();
 
@@ -178,6 +183,30 @@ pub struct FfiQuotedReply {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExtraMedia {
+    pub file_index: u32,
+    pub media_kind: String,
+    pub mime_type: Option<String>,
+    pub filename: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMediaResult {
+    Ready { path: String, mime: String },
+    Pending,
+    Unavailable { status: u16, message: String },
+    Gone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTranscript {
+    pub text: String,
+    pub summary: Option<String>,
+    pub language: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMessage {
     pub provider: String,
     pub account_id: String,
@@ -192,7 +221,10 @@ pub struct FfiMessage {
     pub reply_broadcast: bool,
     pub quoted: Option<FfiQuotedReply>,
     pub media_kind: Option<String>,
+    pub mime_type: Option<String>,
     pub filename: Option<String>,
+    pub file_size: Option<u64>,
+    pub extra_media: Vec<FfiExtraMedia>,
     pub reactions: Vec<FfiReaction>,
     pub read_status: String,
     pub deleted: bool,
@@ -224,8 +256,10 @@ struct SyncCounts {
 pub struct PostboxEngine {
     store: Mutex<Store>,
     hub: Mutex<Option<HubClient>>,
+    hub_http: Mutex<Option<HubHttpConfig>>,
     confirmed_sends: Mutex<HashMap<String, FfiSendResult>>,
     avatars: AvatarCache,
+    media_dir: PathBuf,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -239,12 +273,15 @@ impl PostboxEngine {
         let _ = store.recover_uncertain_on_startup()?;
         let store = Mutex::new(store);
         let avatars = AvatarCache::new(path);
+        let media_dir = voice::media_cache_dir(path);
         let runtime = build_runtime()?;
         Ok(Arc::new(Self {
             store,
             hub: Mutex::new(None),
+            hub_http: Mutex::new(None),
             confirmed_sends: Mutex::new(HashMap::new()),
             avatars,
+            media_dir,
             runtime,
         }))
     }
@@ -264,8 +301,9 @@ impl PostboxEngine {
         token: String,
     ) -> Result<HubProbeSummary, PostboxFfiError> {
         let (endpoint, token) = validate_hub(&url, &token)?;
-        let client = HubClient::new(endpoint, token)?;
+        let client = HubClient::new(endpoint.clone(), &token)?;
         *self.lock_hub()? = Some(client.clone());
+        *self.lock_hub_http()? = Some(HubHttpConfig { endpoint, token });
         self.sync_summary(&client)
     }
 
@@ -514,13 +552,21 @@ impl PostboxEngine {
                 if !rows.is_empty() {
                     let mut store = self.lock_store()?;
                     store.upsert_messages_batch(&rows)?;
+                    for item in &fetched {
+                        if !item.extra_files.is_empty() || item.raw.get("files").is_some() {
+                            let id = &item.msg_id;
+                            let files = &item.extra_files;
+                            store.upsert_message_extra_media(&key, id, files)?;
+                        }
+                    }
                 }
             }
         }
         let store = self.lock_store()?;
         let messages = store.list_messages(&key, limit, cursor.as_ref())?;
+        let extra_media = store.list_extra_media_for_chat(&key)?;
         drop(store);
-        Ok(thread::to_ffi_messages(&messages))
+        Ok(thread::to_ffi_messages(&messages, &extra_media))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -710,6 +756,292 @@ impl PostboxEngine {
         link.ok_or_else(|| internal("no Slack permalink available for this message"))
     }
 
+    pub fn fetch_media_attachment(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        msg_id: String,
+        file_index: Option<u32>,
+    ) -> Result<FfiMediaResult, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let path = voice::build_media_path(&key.id, &msg_id, file_index)?;
+        let eff_id = voice::effective_media_id(&msg_id, file_index);
+        let cache_key = voice::media_cache_key(&key, &eff_id);
+        let (cached_meta, msg_hint) = {
+            let store = self.lock_store()?;
+            if store.is_media_gone(&key, &eff_id)? {
+                return Ok(FfiMediaResult::Gone);
+            }
+            let cached = store.get_media_cache(&cache_key)?;
+            let hint = store.get_message(&key, &msg_id)?;
+            (cached, hint)
+        };
+        if let Some(entry) = cached_meta {
+            let full = self.media_dir.join(&entry.rel_path);
+            if full.is_file() {
+                let _ = self.lock_store()?.touch_media_cache(&cache_key, unix_now());
+                return Ok(FfiMediaResult::Ready {
+                    path: full.to_string_lossy().into_owned(),
+                    mime: entry.mime_type,
+                });
+            }
+        }
+        let cfg = self.require_hub_http()?;
+        let outcome = self.block(voice::fetch_media_http(&cfg, &path))?;
+        match outcome {
+            HttpMediaOutcome::Ready { bytes, mime } => {
+                let filename = msg_hint.as_ref().and_then(|m| m.filename.as_deref());
+                let kind = msg_hint.as_ref().and_then(|m| m.media_kind);
+                let ext = voice::resolve_media_extension(filename, Some(&mime), kind);
+                let dir = &self.media_dir;
+                let saved = voice::write_cached_media(dir, &cache_key, &ext, &bytes)?;
+                let (full_path, rel_path) = saved;
+                let entry = MediaCacheEntry {
+                    cache_key,
+                    sha256: voice::sha256_hex(&bytes),
+                    rel_path,
+                    mime_type: mime.clone(),
+                    byte_size: bytes.len() as u64,
+                    last_accessed_at: unix_now(),
+                };
+                self.lock_store()?.upsert_media_cache(&entry)?;
+                Ok(FfiMediaResult::Ready {
+                    path: full_path,
+                    mime,
+                })
+            }
+            HttpMediaOutcome::Pending => Ok(FfiMediaResult::Pending),
+            HttpMediaOutcome::Gone => {
+                self.lock_store()?.mark_media_gone(&key, &eff_id, unix_now())?;
+                Ok(FfiMediaResult::Gone)
+            }
+            HttpMediaOutcome::Unavailable { status, message } => {
+                Ok(FfiMediaResult::Unavailable { status, message })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_media_message(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        file_path: String,
+        filename: String,
+        caption: String,
+        reply_to_id: Option<String>,
+        ptt: bool,
+        client_id: String,
+    ) -> Result<FfiSendResult, PostboxFfiError> {
+        let client_id = client_id.trim().to_owned();
+        if let Some(cached) = self.lock_confirmed()?.get(&client_id).cloned() {
+            return Ok(cached);
+        }
+        let key = chat_key(&provider, account_id, chat_id)?;
+        if !is_valid_client_id(&client_id) {
+            return Err(internal("invalid client_id"));
+        }
+        postbox_hub::valid_text(&caption)?;
+        let bytes = fs::read(&file_path).map_err(io_error)?;
+        if bytes.is_empty() {
+            return Err(internal("attachment file cannot be empty"));
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(internal("attachment exceeds 64 MiB limit"));
+        }
+        let wire_name = if ptt {
+            voice::validate_transcribe_payload(&bytes, "voice.ogg")?;
+            "voice.ogg".to_owned()
+        } else {
+            let trimmed = filename.trim();
+            if trimmed.is_empty() {
+                "attachment.bin".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let (media_kind, mime_type) = voice::infer_media_kind(&wire_name, ptt);
+        let reply_target = reply_to_id.filter(|id| !id.is_empty());
+        let now_iso = thread::format_utc_iso(unix_now());
+        let mut optimistic = optimistic_message(
+            &key,
+            &client_id,
+            &now_iso,
+            &caption,
+            reply_target.clone(),
+            false,
+        );
+        optimistic.media_kind = Some(media_kind);
+        optimistic.mime_type = Some(mime_type.clone());
+        optimistic.filename = Some(wire_name.clone());
+        optimistic.file_size = Some(bytes.len() as u64);
+        {
+            let mut store = self.lock_store()?;
+            store.upsert_message(&optimistic)?;
+            store.delete_draft(&key)?;
+        }
+        let Some(client) = self.lock_hub()?.clone() else {
+            let mut failed = optimistic;
+            failed.read_status = ReadStatus::Failed;
+            self.lock_store()?.upsert_message(&failed)?;
+            return Err(hub_missing());
+        };
+        let send_req = SendFileRequest {
+            chat: &key.id,
+            text: &caption,
+            reply_to: reply_target.as_deref().unwrap_or(""),
+            client_id: &client_id,
+            ptt,
+            filename: &wire_name,
+            bytes: &bytes,
+        };
+        match self.block(client.send_file(send_req)) {
+            Ok(reply) => {
+                let final_id = if reply.msg_id.is_empty() {
+                    client_id.clone()
+                } else {
+                    reply.msg_id.clone()
+                };
+                let final_ts = if reply.ts.is_empty() {
+                    now_iso
+                } else {
+                    reply.ts.clone()
+                };
+                let mut confirmed = optimistic;
+                confirmed.msg_id = final_id.clone();
+                confirmed.ts = final_ts.clone();
+                confirmed.read_status = ReadStatus::Sent;
+                let preview = if caption.trim().is_empty() {
+                    if ptt {
+                        "Voice note".to_owned()
+                    } else {
+                        wire_name.clone()
+                    }
+                } else {
+                    caption.clone()
+                };
+                let cache_key = voice::media_cache_key(&key, &final_id);
+                let ext = voice::resolve_media_extension(
+                    Some(&wire_name),
+                    Some(&mime_type),
+                    Some(media_kind),
+                );
+                let dir = &self.media_dir;
+                let saved = voice::write_cached_media(dir, &cache_key, &ext, &bytes);
+                if let Ok((_, rel_path)) = saved {
+                    let entry = MediaCacheEntry {
+                        cache_key,
+                        sha256: voice::sha256_hex(&bytes),
+                        rel_path,
+                        mime_type,
+                        byte_size: bytes.len() as u64,
+                        last_accessed_at: unix_now(),
+                    };
+                    let _ = self.lock_store()?.upsert_media_cache(&entry);
+                }
+                let message = self.finish_outbox_send(
+                    &key,
+                    &client_id,
+                    None,
+                    &confirmed,
+                    &final_ts,
+                    &preview,
+                )?;
+                let result = FfiSendResult {
+                    client_id: client_id.clone(),
+                    msg_id: final_id,
+                    ts: final_ts,
+                    status: reply.status,
+                    message,
+                };
+                self.lock_confirmed()?.insert(client_id, result.clone());
+                Ok(result)
+            }
+            Err(err) => {
+                let mut failed = optimistic;
+                failed.read_status = ReadStatus::Failed;
+                self.lock_store()?.upsert_message(&failed)?;
+                Err(PostboxFfiError::from(err))
+            }
+        }
+    }
+
+    pub fn encode_pcm_to_ogg_opus(
+        &self,
+        pcm_samples: Vec<i16>,
+        sample_rate: u32,
+    ) -> Result<Vec<u8>, PostboxFfiError> {
+        voice::encode_pcm_to_ogg_opus(&pcm_samples, sample_rate)
+    }
+
+    pub fn transcribe_audio(
+        &self,
+        ogg_bytes: Vec<u8>,
+        language: String,
+    ) -> Result<String, PostboxFfiError> {
+        voice::validate_transcribe_payload(&ogg_bytes, voice::TRANSCRIBE_FILENAME)?;
+        let cfg = self.require_hub_http()?;
+        self.block(voice::post_transcribe_http(&cfg, &ogg_bytes, &language))
+    }
+
+    pub fn get_cached_transcript(
+        &self,
+        msg_key: String,
+    ) -> Result<Option<FfiTranscript>, PostboxFfiError> {
+        let store = self.lock_store()?;
+        let rec = store.get_transcript_record(&msg_key)?;
+        Ok(rec.map(|item| FfiTranscript {
+            text: item.raw_text,
+            summary: item.formatted_text,
+            language: item.language,
+        }))
+    }
+
+    pub fn save_cached_transcript(
+        &self,
+        msg_key: String,
+        language: String,
+        text: String,
+        summary: Option<String>,
+    ) -> Result<(), PostboxFfiError> {
+        let now = unix_now();
+        let store = self.lock_store()?;
+        let _ = store.cache_raw_transcript(&msg_key, &language, &text, now)?;
+        if let Some(formatted) = summary.filter(|s| !s.trim().is_empty()) {
+            let _ = store.save_formatted_transcript(&msg_key, &formatted, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn get_voice_position(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        msg_id: String,
+    ) -> Result<Option<u64>, PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let found = self.lock_store()?.get_voice_position(&key, &msg_id)?;
+        Ok(found.map(|(pos_ms, _)| pos_ms))
+    }
+
+    pub fn save_voice_position(
+        &self,
+        provider: String,
+        account_id: String,
+        chat_id: String,
+        msg_id: String,
+        pos_ms: u64,
+        dur_ms: u64,
+    ) -> Result<(), PostboxFfiError> {
+        let key = chat_key(&provider, account_id, chat_id)?;
+        let mut store = self.lock_store()?;
+        store.save_voice_position(&key, &msg_id, pos_ms, dur_ms, unix_now())?;
+        Ok(())
+    }
+
     pub fn core_version(&self) -> String {
         let ffi = env!("CARGO_PKG_VERSION");
         format!("postbox-ffi {ffi} (postbox-rs {POSTBOX_RS_REV})")
@@ -723,6 +1055,10 @@ impl PostboxEngine {
 
     fn lock_hub(&self) -> Result<MutexGuard<'_, Option<HubClient>>, PostboxFfiError> {
         self.hub.lock().map_err(poison_error)
+    }
+
+    fn lock_hub_http(&self) -> Result<MutexGuard<'_, Option<HubHttpConfig>>, PostboxFfiError> {
+        self.hub_http.lock().map_err(poison_error)
     }
 
     fn lock_confirmed(
@@ -820,12 +1156,14 @@ impl PostboxEngine {
             store.upsert_chat(&chat, unix_now())?;
         }
         let recent = store.list_messages(key, MESSAGE_PAGE, None)?;
+        let extra_media = store.list_extra_media_for_chat(key)?;
         drop(store);
-        let shaped = thread::to_ffi_messages(&recent);
+        let shaped = thread::to_ffi_messages(&recent, &extra_media);
         let found = shaped.into_iter().find(|m| m.msg_id == confirmed.msg_id);
         let fallback = || {
             let one = std::slice::from_ref(confirmed);
-            thread::to_ffi_messages(one).into_iter().next().unwrap()
+            let list = thread::to_ffi_messages(one, &extra_media);
+            list.into_iter().next().unwrap()
         };
         Ok(found.unwrap_or_else(fallback))
     }
@@ -864,6 +1202,11 @@ impl PostboxEngine {
     fn require_hub(&self) -> Result<HubClient, PostboxFfiError> {
         let client = self.lock_hub()?.clone();
         client.ok_or_else(hub_missing)
+    }
+
+    fn require_hub_http(&self) -> Result<HubHttpConfig, PostboxFfiError> {
+        let cfg = self.lock_hub_http()?.clone();
+        cfg.ok_or_else(hub_missing)
     }
 
     fn block<F: Future>(&self, future: F) -> F::Output {
@@ -2382,5 +2725,178 @@ mod tests {
         let found = msgs.iter().find(|m| m.msg_id == "1700000005.654321");
         assert!(found.unwrap().deleted);
         assert_eq!(requested(&requests, "POST /v1/wazig/delete").len(), 1);
+    }
+
+    #[test]
+    fn fetch_media_attachment_handles_ready_cache_file_index_410_gone_and_502() {
+        let attempts_502 = Arc::new(Mutex::new(0usize));
+        let attempts_ref = Arc::clone(&attempts_502);
+        let (url, requests) = serve_dynamic(move |req, _| {
+            if req.contains("GET /v1/wazig/chats") {
+                return http("200 OK", "application/json", "[]");
+            }
+            if req.contains("GET /v1/wazig/media/slack%3AT001%3AC1/1700.1?file=1 ") {
+                return http("200 OK", "image/png", "PNGDATA1");
+            }
+            if req.contains("GET /v1/wazig/media/telegram%3A77/tg-gone ") {
+                return http("410 Gone", "text/plain", "expired");
+            }
+            if req.contains("GET /v1/wazig/media/telegram%3A77/tg-502 ") {
+                let mut count = attempts_ref.lock().unwrap();
+                *count += 1;
+                if *count == 1 {
+                    return http("502 Bad Gateway", "text/plain", "telegram error");
+                }
+                return http("200 OK", "image/jpeg", "JPGDATA");
+            }
+            if req.contains("GET /v1/wazig/media/telegram%3A77/tg-pending ") {
+                return http("202 Accepted", "text/plain", "");
+            }
+            http("404 Not Found", "text/plain", "")
+        });
+
+        let engine = engine();
+        engine.connect_and_sync_chats(url, TOKEN.to_owned()).unwrap();
+        engine.apply_hub_chats(&fixture()).unwrap();
+
+        let fetch = |p: &str, a: &str, c: &str, m: &str, idx: Option<u32>| {
+            let res = engine.fetch_media_attachment(p.into(), a.into(), c.into(), m.into(), idx);
+            res.unwrap()
+        };
+
+        let r1 = fetch("slack", "T001", SLACK, "1700.1", Some(1));
+        let path1 = match r1 {
+            FfiMediaResult::Ready { path, mime } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(fs::read(&path).unwrap(), b"PNGDATA1");
+                path
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let r1_cached = fetch("slack", "T001", SLACK, "1700.1", Some(1));
+        assert_eq!(
+            r1_cached,
+            FfiMediaResult::Ready {
+                path: path1,
+                mime: "image/png".to_owned(),
+            }
+        );
+        assert_eq!(requested(&requests, "1700.1?file=1").len(), 1);
+
+        let gone1 = fetch("telegram", "telegram", TELEGRAM, "tg-gone", None);
+        assert_eq!(gone1, FfiMediaResult::Gone);
+        let gone2 = fetch("telegram", "telegram", TELEGRAM, "tg-gone", None);
+        assert_eq!(gone2, FfiMediaResult::Gone);
+        assert_eq!(requested(&requests, "tg-gone").len(), 1);
+
+        let err502 = fetch("telegram", "telegram", TELEGRAM, "tg-502", None);
+        assert!(matches!(err502, FfiMediaResult::Unavailable { status: 502, .. }));
+        let retry502 = fetch("telegram", "telegram", TELEGRAM, "tg-502", None);
+        assert!(matches!(retry502, FfiMediaResult::Ready { .. }));
+
+        let pend = fetch("telegram", "telegram", TELEGRAM, "tg-pending", None);
+        assert_eq!(pend, FfiMediaResult::Pending);
+    }
+
+    #[test]
+    fn send_voice_note_and_transcribe_use_ogg_opus_and_android_user_agent() {
+        let send_ok = concat!(
+            r#"{"client_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
+            r#""msg_id":"voice-srv-1","ts":"2026-12-02T10:15:00Z","status":"sent"}"#,
+        );
+        let transcribe_resp = http("200 OK", "application/json", r#"{"text":"  Hallo Postbox  "}"#);
+        let routes = vec![
+            empty_chats(),
+            ("POST /v1/wazig/send", http("200 OK", "application/json", send_ok)),
+            ("POST /v1/wazig/transcribe", transcribe_resp),
+        ];
+        let (engine, requests) = connected(routes);
+        engine.apply_hub_chats(&fixture()).unwrap();
+
+        let pcm: Vec<i16> = (0..4_800)
+            .map(|i| {
+                let phase = 2.0 * std::f32::consts::PI * 300.0 * (i as f32) / 48_000.0;
+                (phase.sin() * 12_000.0) as i16
+            })
+            .collect();
+        let ogg = engine.encode_pcm_to_ogg_opus(pcm, 48_000).unwrap();
+        assert!(ogg.starts_with(b"OggS"));
+        assert!(ogg.windows(8).any(|w| w == b"OpusHead"));
+        assert!(ogg.windows(8).any(|w| w == b"OpusTags"));
+
+        let text = engine.transcribe_audio(ogg.clone(), "de".into()).unwrap();
+        assert_eq!(text, "Hallo Postbox");
+        let transcribe_reqs = requested(&requests, "POST /v1/wazig/transcribe");
+        assert_eq!(transcribe_reqs.len(), 1);
+        let lower_req = transcribe_reqs[0].to_ascii_lowercase();
+        assert!(lower_req.contains("user-agent: postbox-android"));
+        assert!(lower_req.contains("authorization: bearer test-token"));
+        assert!(transcribe_reqs[0].contains("cohere-transcribe-2.0"));
+        assert!(transcribe_reqs[0].contains("filename=\"audio.ogg\""));
+
+        let tmp = std::env::temp_dir().join(format!("pb-voice-{}.ogg", std::process::id()));
+        fs::write(&tmp, &ogg).unwrap();
+        let cid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        let sent = engine.send_media_message(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            tmp.to_string_lossy().into_owned(),
+            "ignored.m4a".into(),
+            String::new(),
+            None,
+            true,
+            cid.clone(),
+        );
+        let sent = sent.unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(sent.msg_id, "voice-srv-1");
+        assert_eq!(sent.message.media_kind.as_deref(), Some("voice"));
+        assert_eq!(sent.message.filename.as_deref(), Some("voice.ogg"));
+
+        let dup = engine.send_media_message(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "/nonexistent".into(),
+            "voice.ogg".into(),
+            String::new(),
+            None,
+            true,
+            cid,
+        );
+        let dup = dup.unwrap();
+        assert_eq!(dup.msg_id, "voice-srv-1");
+
+        let send_reqs = requested(&requests, "POST /v1/wazig/send");
+        assert_eq!(send_reqs.len(), 1);
+        assert!(send_reqs[0].contains("name=\"ptt\"\r\n\r\ntrue\r\n"));
+        assert!(send_reqs[0].contains("filename=\"voice.ogg\""));
+
+        let key = "telegram:telegram:telegram:77:voice-srv-1".to_owned();
+        let summary = Some("Short summary".to_owned());
+        let saved = engine.save_cached_transcript(key.clone(), "de".into(), text, summary.clone());
+        saved.unwrap();
+        let cached = engine.get_cached_transcript(key).unwrap().unwrap();
+        assert_eq!(cached.text, "Hallo Postbox");
+        assert_eq!(cached.summary, summary);
+        assert_eq!(cached.language, "de");
+
+        let saved_pos = engine.save_voice_position(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "voice-srv-1".into(),
+            4_500,
+            14_000,
+        );
+        saved_pos.unwrap();
+        let pos = engine.get_voice_position(
+            "telegram".into(),
+            "telegram".into(),
+            TELEGRAM.into(),
+            "voice-srv-1".into(),
+        );
+        assert_eq!(pos.unwrap(), Some(4_500));
     }
 }

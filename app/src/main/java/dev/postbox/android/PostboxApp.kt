@@ -15,6 +15,8 @@ import dev.postbox.android.ui.theme.PostboxTheme
 fun PostboxApp(viewModel: PostboxViewModel) {
     val state by viewModel.state.collectAsState()
     val avatars by viewModel.avatars.collectAsState()
+    val voicePlayback by viewModel.voicePlayback.collectAsState()
+    val voiceRecording by viewModel.voiceRecording.collectAsState()
     val inboxActions = remember(viewModel) { viewModel.inboxActions() }
     val threadActions = remember(viewModel) { viewModel.threadActions() }
     PostboxTheme(state.theme) {
@@ -34,12 +36,15 @@ fun PostboxApp(viewModel: PostboxViewModel) {
                     state = thread,
                     actions = threadActions,
                     avatar = avatars[thread.chat.key],
+                    voicePlayback = voicePlayback,
+                    voiceRecording = voiceRecording,
                     zone = viewModel.currentZone(),
                 )
             }
             else -> UnifiedInboxShell(
                 state = state.inbox,
                 theme = state.theme,
+                dictationLanguage = state.dictationLanguage,
                 actions = inboxActions,
                 avatars = avatars,
                 zone = viewModel.currentZone(),
@@ -53,6 +58,7 @@ fun PostboxViewModel.inboxActions(): InboxActions = InboxActions(
     onSelectFilter = ::onSelectFilter,
     onToggleUnreadOnly = ::onToggleUnreadOnly,
     onThemeChange = ::onThemeChange,
+    onDictationLanguageChange = ::onDictationLanguageChange,
     onSwipeArchive = ::onSwipeArchive,
     onUndoArchive = ::onUndoArchive,
     onUndoShown = ::onUndoShown,
@@ -96,6 +102,20 @@ fun PostboxViewModel.threadActions(): ThreadActions = ThreadActions(
     onSlackThreadDraftChange = ::onSlackThreadDraftChange,
     onToggleSlackBroadcast = ::onToggleSlackBroadcast,
     onSendSlackThreadReply = ::onSendSlackThreadReply,
+    onStageAttachment = ::onStageAttachment,
+    onRemoveStagedAttachment = ::onRemoveStagedAttachment,
+    onOpenLightbox = ::onOpenLightbox,
+    onCloseLightbox = ::onCloseLightbox,
+    onRetryMedia = ::onRetryMedia,
+    onPlayPauseVoice = ::onPlayPauseVoice,
+    onSeekVoice = ::onSeekVoice,
+    onCycleVoiceSpeed = ::onCycleVoiceSpeed,
+    onTranscribeVoice = ::onTranscribeVoice,
+    onToggleTranscript = ::onToggleTranscript,
+    onStartVoiceRecording = ::onStartVoiceRecording,
+    onToggleRecordingLock = ::onToggleRecordingLock,
+    onCancelRecording = ::onCancelRecording,
+    onFinishRecording = ::onFinishRecording,
     onShowNotice = ::onShowThreadNotice,
     onNoticeShown = ::onThreadNoticeShown,
 )

@@ -179,9 +179,17 @@ class ThemePreferences(private val prefs: SharedPreferences) {
         prefs.edit().putString(KEY_THEME, mode.name).apply()
     }
 
+    fun loadDictationLanguage(): DictationLanguage =
+        DictationLanguage.fromWire(prefs.getString(KEY_DICTATION_LANGUAGE, null))
+
+    fun saveDictationLanguage(language: DictationLanguage) {
+        prefs.edit().putString(KEY_DICTATION_LANGUAGE, language.wire).apply()
+    }
+
     companion object {
         const val PREFS_NAME = "postbox_settings"
         private const val KEY_THEME = "theme_mode"
+        private const val KEY_DICTATION_LANGUAGE = "dictation_language"
 
         fun create(context: Context): ThemePreferences =
             ThemePreferences(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))

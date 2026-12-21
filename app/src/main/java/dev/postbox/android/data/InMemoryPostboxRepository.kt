@@ -11,11 +11,22 @@ data class RecordedReaction(
     val remove: Boolean,
 )
 
+data class RecordedMediaSend(
+    val chatKey: String,
+    val filePath: String,
+    val filename: String,
+    val caption: String,
+    val ptt: Boolean,
+    val clientId: String,
+)
+
 class InMemoryPostboxRepository(
     chats: List<ChatItem> = PostboxFixtures.chats,
     private val accounts: List<AccountSummary> = PostboxFixtures.accounts,
     private val messages: List<FixtureMessage> = PostboxFixtures.messages,
     initialThreadMessages: Map<String, List<MessageItem>> = PostboxFixtures.threadMessages,
+    initialMedia: Map<String, MediaFetchResult> = emptyMap(),
+    initialTranscripts: Map<String, VoiceTranscript> = emptyMap(),
 ) : PostboxRepository {
     private val chats = chats.associateBy { it.key }.toMutableMap()
     private val chatWakes = mutableMapOf<String, Long>()
@@ -23,12 +34,19 @@ class InMemoryPostboxRepository(
     private val drafts = mutableMapOf<String, String>()
     private val threadStore = initialThreadMessages.mapValues { (_, list) -> list.toMutableList() }.toMutableMap()
     private val sentByClientId = mutableMapOf<String, SendResult>()
+    private val mediaStates = initialMedia.toMutableMap()
+    private val transcripts = initialTranscripts.toMutableMap()
+    private val voicePositions = mutableMapOf<String, Long>()
     private var nextSeq = 100
     private var hubUrl: String? = null
 
     val recordedReactions: MutableList<RecordedReaction> = mutableListOf()
+    val recordedMediaSends: MutableList<RecordedMediaSend> = mutableListOf()
+    val recordedTranscriptions: MutableList<Pair<Int, DictationLanguage>> = mutableListOf()
     val markedReadChatKeys: MutableList<String> = mutableListOf()
     var failNextSend: Boolean = false
+    var nextTranscriptionText: String = "Transcribed voice message"
+    var mediaFetchHandler: ((ChatItem, String, Int?) -> MediaFetchResult)? = null
 
     override fun validate(credentials: HubCredentials): Result<String> =
         when (val check = HubConfigValidator.validate(credentials.hubUrl, credentials.bearerToken)) {
@@ -270,7 +288,127 @@ class InMemoryPostboxRepository(
         return Result.success(url)
     }
 
+    fun setMediaResult(chat: ChatItem, msgId: String, fileIndex: Int? = null, result: MediaFetchResult) {
+        val effId = if (fileIndex == null) msgId else "$msgId:file:$fileIndex"
+        mediaStates["${chat.key}:$effId"] = result
+    }
+
+    override fun fetchMediaAttachment(
+        chat: ChatItem,
+        msgId: String,
+        fileIndex: Int?,
+    ): Result<MediaFetchResult> {
+        mediaFetchHandler?.let { handler ->
+            return Result.success(handler(chat, msgId, fileIndex))
+        }
+        val effId = if (fileIndex == null) msgId else "$msgId:file:$fileIndex"
+        val key = "${chat.key}:$effId"
+        val found = mediaStates[key] ?: mediaStates[effId]
+            ?: MediaFetchResult.Unavailable(404, "Media unavailable on Hub")
+        return Result.success(found)
+    }
+
+    override fun sendMediaMessage(
+        chat: ChatItem,
+        filePath: String,
+        filename: String,
+        caption: String,
+        replyToId: String?,
+        ptt: Boolean,
+        clientId: String,
+    ): Result<SendResult> {
+        sentByClientId[clientId]?.let { return Result.success(it) }
+        val wireFilename = if (ptt) "voice.ogg" else filename.ifBlank { "attachment.bin" }
+        val kind = if (ptt) "voice" else MediaActions.inferMediaKind(wireFilename, null)
+        val mime = if (ptt) "audio/ogg" else MediaActions.inferMimeType(wireFilename)
+        recordedMediaSends += RecordedMediaSend(chat.key, filePath, wireFilename, caption, ptt, clientId)
+        drafts.remove(chat.key)
+        nextSeq += 1
+        val ts = if (chat.provider == ProviderKind.Slack) {
+            "1733134200.%06d".format(nextSeq)
+        } else {
+            "2026-12-02T10:%02d:00Z".format((nextSeq % 59).coerceAtLeast(1))
+        }
+        val serverId = if (chat.provider == ProviderKind.Slack) ts else "media-srv-$nextSeq"
+        val confirmed = MessageItem(
+            provider = chat.provider,
+            accountId = chat.accountId,
+            chatId = chat.chatId,
+            msgId = serverId,
+            senderId = "me",
+            senderName = "You",
+            fromMe = true,
+            ts = ts,
+            body = caption,
+            replyToId = replyToId,
+            mediaKind = kind,
+            mimeType = mime,
+            filename = wireFilename,
+            durationSecs = if (ptt) 4 else null,
+            waveform = if (ptt) DEFAULT_WAVEFORM else emptyList(),
+            readStatus = MessageReadStatus.Sent,
+            clientId = clientId,
+        )
+        val bucket = threadStore.getOrPut(chat.key) { mutableListOf() }
+        bucket += confirmed
+        mediaStates["${chat.key}:$serverId"] = MediaFetchResult.Ready(filePath, mime)
+        chats[chat.key]?.let { existing ->
+            val preview = caption.ifBlank { if (ptt) "Voice note" else wireFilename }
+            chats[chat.key] = existing.copy(lastMessageTs = ts, lastMessagePreview = preview)
+        }
+        val result = SendResult(clientId, serverId, ts, "sent", confirmed)
+        sentByClientId[clientId] = result
+        return Result.success(result)
+    }
+
+    override fun encodePcmToOggOpus(pcmSamples: ShortArray, sampleRate: Int): Result<ByteArray> {
+        if (pcmSamples.isEmpty() || sampleRate <= 0) {
+            return Result.failure(PostboxException(PostboxErrorKind.Internal, "invalid pcm input"))
+        }
+        val header = "OggS\u0000\u0002OpusHeadOpusTags".toByteArray(Charsets.ISO_8859_1)
+        val pad = ByteArray(32) { (it and 0xFF).toByte() }
+        return Result.success(header + pad)
+    }
+
+    override fun transcribeAudio(oggBytes: ByteArray, language: DictationLanguage): Result<String> {
+        if (oggBytes.size < 4 || String(oggBytes.copyOfRange(0, 4), Charsets.ISO_8859_1) != "OggS") {
+            return Result.failure(PostboxException(PostboxErrorKind.Internal, "audio must be Ogg Opus"))
+        }
+        recordedTranscriptions += oggBytes.size to language
+        return Result.success(nextTranscriptionText)
+    }
+
+    override fun getCachedTranscript(msgKey: String): Result<VoiceTranscript?> =
+        Result.success(transcripts[msgKey])
+
+    override fun saveCachedTranscript(msgKey: String, transcript: VoiceTranscript): Result<Unit> {
+        transcripts[msgKey] = transcript
+        return Result.success(Unit)
+    }
+
+    override fun getVoicePositionMs(chat: ChatItem, msgId: String): Result<Long> =
+        Result.success(voicePositions["${chat.key}:$msgId"] ?: 0L)
+
+    override fun saveVoicePositionMs(chat: ChatItem, msgId: String, posMs: Long, durMs: Long): Result<Unit> {
+        val key = "${chat.key}:$msgId"
+        if (posMs <= 0L || (durMs > 0L && durMs - posMs <= 500L)) {
+            voicePositions.remove(key)
+        } else {
+            voicePositions[key] = posMs
+        }
+        return Result.success(Unit)
+    }
+
     override fun coreVersion(): String = "in-memory fixtures"
+
+    companion object {
+        val DEFAULT_WAVEFORM: List<Float> = listOf(
+            0.25f, 0.42f, 0.78f, 0.92f, 0.64f, 0.35f, 0.50f, 0.88f,
+            0.96f, 0.72f, 0.45f, 0.30f, 0.58f, 0.84f, 0.90f, 0.62f,
+            0.40f, 0.55f, 0.76f, 0.98f, 0.70f, 0.48f, 0.34f, 0.60f,
+            0.82f, 0.68f, 0.44f, 0.38f, 0.66f, 0.52f, 0.36f, 0.24f,
+        )
+    }
 
     private fun shaped(nowUnix: Long): List<ChatItem> = chats.values.map { chat ->
         val own = chatWakes[chat.key]?.takeIf { it > nowUnix }

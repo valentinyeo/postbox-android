@@ -3,13 +3,16 @@ package dev.postbox.android.data
 import dev.postbox.android.ffi.FfiAccount
 import dev.postbox.android.ffi.FfiAvatarState
 import dev.postbox.android.ffi.FfiChat
+import dev.postbox.android.ffi.FfiExtraMedia
 import dev.postbox.android.ffi.FfiInboxTab
+import dev.postbox.android.ffi.FfiMediaResult
 import dev.postbox.android.ffi.FfiMessage
 import dev.postbox.android.ffi.FfiMessageHit
 import dev.postbox.android.ffi.FfiQuotedReply
 import dev.postbox.android.ffi.FfiReaction
 import dev.postbox.android.ffi.FfiRemoteArchive
 import dev.postbox.android.ffi.FfiSendResult
+import dev.postbox.android.ffi.FfiTranscript
 import dev.postbox.android.ffi.FfiViewQuery
 import dev.postbox.android.ffi.HubProbeSummary
 import dev.postbox.android.ffi.PostboxEngine
@@ -151,6 +154,67 @@ enum class MessageReadStatus(val wire: String) {
     }
 }
 
+enum class DictationLanguage(val wire: String, val label: String) {
+    Auto("auto", "Auto"),
+    English("en", "English"),
+    German("de", "German");
+
+    companion object {
+        fun fromWire(raw: String?): DictationLanguage =
+            entries.firstOrNull { it.wire == raw?.trim()?.lowercase() } ?: Auto
+    }
+}
+
+data class ExtraMediaAttachment(
+    val fileIndex: Int,
+    val mediaKind: String,
+    val mimeType: String? = null,
+    val filename: String? = null,
+    val fileSize: Long? = null,
+)
+
+data class MediaItemDescriptor(
+    val msgId: String,
+    val fileIndex: Int?,
+    val mediaKind: String,
+    val mimeType: String?,
+    val filename: String?,
+    val fileSize: Long?,
+) {
+    val cacheKey: String get() = if (fileIndex == null) msgId else "$msgId:file:$fileIndex"
+
+    val isImage: Boolean get() = mediaKind == "image" || mediaKind == "gif" || mediaKind == "sticker"
+
+    val isVideo: Boolean get() = mediaKind == "video"
+
+    val isVoice: Boolean get() = mediaKind == "voice" || mediaKind == "audio"
+}
+
+sealed interface MediaFetchResult {
+    data class Ready(val path: String, val mime: String) : MediaFetchResult
+
+    data object Pending : MediaFetchResult
+
+    data class Unavailable(val status: Int, val message: String) : MediaFetchResult
+
+    data object Gone : MediaFetchResult
+}
+
+data class VoiceTranscript(
+    val text: String,
+    val summary: String? = null,
+    val language: String = "auto",
+)
+
+data class StagedAttachment(
+    val id: String,
+    val filePath: String,
+    val filename: String,
+    val mimeType: String,
+    val mediaKind: String,
+    val fileSize: Long,
+)
+
 data class ReactionItem(val emoji: String, val count: Int, val fromMe: Boolean)
 
 data class QuotedReply(val msgId: String, val senderName: String?, val snippet: String)
@@ -169,13 +233,43 @@ data class MessageItem(
     val replyBroadcast: Boolean = false,
     val quoted: QuotedReply? = null,
     val mediaKind: String? = null,
+    val mimeType: String? = null,
     val filename: String? = null,
+    val fileSize: Long? = null,
+    val extraMedia: List<ExtraMediaAttachment> = emptyList(),
+    val durationSecs: Int? = null,
+    val waveform: List<Float> = emptyList(),
     val reactions: List<ReactionItem> = emptyList(),
     val readStatus: MessageReadStatus = MessageReadStatus.None,
     val deleted: Boolean = false,
     val clientId: String? = null,
 ) {
     val key: String get() = "${provider.wire}:$accountId:$chatId:$msgId"
+
+    fun allMediaItems(): List<MediaItemDescriptor> {
+        val items = mutableListOf<MediaItemDescriptor>()
+        if (!mediaKind.isNullOrBlank()) {
+            items += MediaItemDescriptor(
+                msgId = msgId,
+                fileIndex = null,
+                mediaKind = mediaKind.lowercase(),
+                mimeType = mimeType,
+                filename = filename,
+                fileSize = fileSize,
+            )
+        }
+        extraMedia.forEach { extra ->
+            items += MediaItemDescriptor(
+                msgId = msgId,
+                fileIndex = extra.fileIndex,
+                mediaKind = extra.mediaKind.lowercase(),
+                mimeType = extra.mimeType,
+                filename = extra.filename,
+                fileSize = extra.fileSize,
+            )
+        }
+        return items
+    }
 }
 
 data class SendResult(
@@ -248,6 +342,34 @@ interface PostboxRepository {
     fun markChatRead(chat: ChatItem, latestMsgId: String? = null): Result<Unit>
 
     fun fetchSlackPermalink(chat: ChatItem, msgTs: String): Result<String>
+
+    fun fetchMediaAttachment(
+        chat: ChatItem,
+        msgId: String,
+        fileIndex: Int? = null,
+    ): Result<MediaFetchResult>
+
+    fun sendMediaMessage(
+        chat: ChatItem,
+        filePath: String,
+        filename: String,
+        caption: String,
+        replyToId: String? = null,
+        ptt: Boolean = false,
+        clientId: String,
+    ): Result<SendResult>
+
+    fun encodePcmToOggOpus(pcmSamples: ShortArray, sampleRate: Int = 48_000): Result<ByteArray>
+
+    fun transcribeAudio(oggBytes: ByteArray, language: DictationLanguage): Result<String>
+
+    fun getCachedTranscript(msgKey: String): Result<VoiceTranscript?>
+
+    fun saveCachedTranscript(msgKey: String, transcript: VoiceTranscript): Result<Unit>
+
+    fun getVoicePositionMs(chat: ChatItem, msgId: String): Result<Long>
+
+    fun saveVoicePositionMs(chat: ChatItem, msgId: String, posMs: Long, durMs: Long): Result<Unit>
 
     fun coreVersion(): String
 }
@@ -394,6 +516,78 @@ class NativePostboxRepository(private val dbPath: String) : PostboxRepository {
         it.fetchSlackPermalink(chat.accountId, chat.chatId, msgTs)
     }
 
+    override fun fetchMediaAttachment(
+        chat: ChatItem,
+        msgId: String,
+        fileIndex: Int?,
+    ): Result<MediaFetchResult> = call { engine ->
+        when (val res = engine.fetchMediaAttachment(
+            chat.provider.wire,
+            chat.accountId,
+            chat.chatId,
+            msgId,
+            fileIndex?.toUInt(),
+        )) {
+            is FfiMediaResult.Ready -> MediaFetchResult.Ready(res.path, res.mime)
+            is FfiMediaResult.Pending -> MediaFetchResult.Pending
+            is FfiMediaResult.Unavailable -> MediaFetchResult.Unavailable(res.status.toInt(), res.message)
+            is FfiMediaResult.Gone -> MediaFetchResult.Gone
+        }
+    }
+
+    override fun sendMediaMessage(
+        chat: ChatItem,
+        filePath: String,
+        filename: String,
+        caption: String,
+        replyToId: String?,
+        ptt: Boolean,
+        clientId: String,
+    ): Result<SendResult> = call { engine ->
+        engine.sendMediaMessage(
+            chat.provider.wire,
+            chat.accountId,
+            chat.chatId,
+            filePath,
+            filename,
+            caption,
+            replyToId,
+            ptt,
+            clientId,
+        ).toSendResult()
+    }
+
+    override fun encodePcmToOggOpus(pcmSamples: ShortArray, sampleRate: Int): Result<ByteArray> = call { engine ->
+        engine.encodePcmToOggOpus(pcmSamples.toList(), sampleRate.coerceAtLeast(1).toUInt())
+    }
+
+    override fun transcribeAudio(oggBytes: ByteArray, language: DictationLanguage): Result<String> = call { engine ->
+        engine.transcribeAudio(oggBytes, language.wire)
+    }
+
+    override fun getCachedTranscript(msgKey: String): Result<VoiceTranscript?> = call { engine ->
+        engine.getCachedTranscript(msgKey)?.toVoiceTranscript()
+    }
+
+    override fun saveCachedTranscript(msgKey: String, transcript: VoiceTranscript): Result<Unit> = call { engine ->
+        engine.saveCachedTranscript(msgKey, transcript.language, transcript.text, transcript.summary)
+    }
+
+    override fun getVoicePositionMs(chat: ChatItem, msgId: String): Result<Long> = call { engine ->
+        engine.getVoicePosition(chat.provider.wire, chat.accountId, chat.chatId, msgId)?.toLong() ?: 0L
+    }
+
+    override fun saveVoicePositionMs(chat: ChatItem, msgId: String, posMs: Long, durMs: Long): Result<Unit> = call {
+        it.saveVoicePosition(
+            chat.provider.wire,
+            chat.accountId,
+            chat.chatId,
+            msgId,
+            posMs.coerceAtLeast(0L).toULong(),
+            durMs.coerceAtLeast(0L).toULong(),
+        )
+    }
+
     override fun coreVersion(): String = call { it.coreVersion() }.getOrElse { "postbox-ffi unavailable" }
 
     private fun <T> call(block: (PostboxEngine) -> T): Result<T> {
@@ -474,6 +668,20 @@ private fun FfiQuotedReply.toQuotedReply() = QuotedReply(
     snippet = snippet,
 )
 
+private fun FfiExtraMedia.toExtraMediaAttachment() = ExtraMediaAttachment(
+    fileIndex = fileIndex.toInt(),
+    mediaKind = mediaKind,
+    mimeType = mimeType,
+    filename = filename,
+    fileSize = fileSize?.toLong(),
+)
+
+private fun FfiTranscript.toVoiceTranscript() = VoiceTranscript(
+    text = text,
+    summary = summary,
+    language = language,
+)
+
 private fun FfiMessage.toMessageItem(): MessageItem? {
     val kind = ProviderKind.fromWire(provider) ?: return null
     return MessageItem(
@@ -490,7 +698,10 @@ private fun FfiMessage.toMessageItem(): MessageItem? {
         replyBroadcast = replyBroadcast,
         quoted = quoted?.toQuotedReply(),
         mediaKind = mediaKind,
+        mimeType = mimeType,
         filename = filename,
+        fileSize = fileSize?.toLong(),
+        extraMedia = extraMedia.map { it.toExtraMediaAttachment() },
         reactions = reactions.map { it.toReactionItem() },
         readStatus = MessageReadStatus.fromWire(readStatus),
         deleted = deleted,

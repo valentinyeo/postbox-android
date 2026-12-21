@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.outlined.AllInbox
@@ -68,6 +70,7 @@ import dev.postbox.android.UndoArchive
 import dev.postbox.android.data.AccountFilter
 import dev.postbox.android.data.AccountSummary
 import dev.postbox.android.data.ChatItem
+import dev.postbox.android.data.DictationLanguage
 import dev.postbox.android.data.HibernatePreset
 import dev.postbox.android.data.InboxTab
 import dev.postbox.android.data.ThemeMode
@@ -112,6 +115,8 @@ object InboxTags {
 
     fun themeOption(mode: ThemeMode): String = "theme-${mode.name.lowercase()}"
 
+    fun dictationLanguageOption(language: DictationLanguage): String = "dictation-lang-${language.wire}"
+
     fun chatRow(chat: ChatItem): String = "chat-row-${chat.provider.wire}-${chat.chatId}"
 
     fun wakeNow(chat: ChatItem): String = "wake-now-${chat.key}"
@@ -132,6 +137,7 @@ class InboxActions(
     val onSelectFilter: (AccountFilter) -> Unit = {},
     val onToggleUnreadOnly: () -> Unit = {},
     val onThemeChange: (ThemeMode) -> Unit = {},
+    val onDictationLanguageChange: (DictationLanguage) -> Unit = {},
     val onSwipeArchive: (ChatItem) -> Unit = {},
     val onUndoArchive: (UndoArchive) -> Unit = {},
     val onUndoShown: (UndoArchive) -> Unit = {},
@@ -160,6 +166,7 @@ fun UnifiedInboxShell(
     theme: ThemeMode,
     actions: InboxActions,
     modifier: Modifier = Modifier,
+    dictationLanguage: DictationLanguage = DictationLanguage.Auto,
     avatars: Map<String, ByteArray> = emptyMap(),
     zone: ZoneId = ZoneId.systemDefault(),
 ) {
@@ -249,9 +256,11 @@ fun UnifiedInboxShell(
     if (settingsOpen) {
         SettingsSheet(
             theme = theme,
+            dictationLanguage = dictationLanguage,
             hubUrl = state.hubUrl,
             coreVersion = state.coreVersion,
             onThemeChange = actions.onThemeChange,
+            onDictationLanguageChange = actions.onDictationLanguageChange,
             onDismiss = { settingsOpen = false },
         )
     }
@@ -403,14 +412,22 @@ private fun EmptyState(tab: InboxTab, unreadOnly: Boolean, modifier: Modifier = 
 @Composable
 private fun SettingsSheet(
     theme: ThemeMode,
+    dictationLanguage: DictationLanguage,
     hubUrl: String,
     coreVersion: String,
     onThemeChange: (ThemeMode) -> Unit,
+    onDictationLanguageChange: (DictationLanguage) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalPostboxPalette.current
     TriageSheet(onDismiss = onDismiss) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp).testTag(InboxTags.SETTINGS_SHEET)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 24.dp)
+                .testTag(InboxTags.SETTINGS_SHEET),
+        ) {
             Text(
                 "Theme",
                 style = MaterialTheme.typography.titleMedium,
@@ -430,6 +447,32 @@ private fun SettingsSheet(
                     RadioButton(selected = mode == theme, onClick = null)
                     Spacer(Modifier.width(12.dp))
                     Text(mode.label, color = rgb(palette.foreground))
+                }
+            }
+            HorizontalDivider(color = rgb(palette.border), modifier = Modifier.padding(vertical = 8.dp))
+            Text(
+                "Dictation language",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = rgb(palette.foreground),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+            DictationLanguage.entries.forEach { lang ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectable(
+                            selected = lang == dictationLanguage,
+                            onClick = { onDictationLanguageChange(lang) },
+                            role = Role.RadioButton,
+                        )
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                        .testTag(InboxTags.dictationLanguageOption(lang)),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = lang == dictationLanguage, onClick = null)
+                    Spacer(Modifier.width(12.dp))
+                    Text(lang.label, color = rgb(palette.foreground))
                 }
             }
             if (hubUrl.isNotEmpty()) {

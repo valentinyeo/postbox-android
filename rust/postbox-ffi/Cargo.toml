@@ -22,6 +22,10 @@ postbox-core = { git = "https://github.com/valentinyeo/postbox-rs.git", rev = "4
 postbox-hub = { git = "https://github.com/valentinyeo/postbox-rs.git", rev = "40d1025433c0072840e63f885eab7faeb554557f" }
 postbox-store = { git = "https://github.com/valentinyeo/postbox-rs.git", rev = "40d1025433c0072840e63f885eab7faeb554557f" }
 uniffi = { version = "0.29.5" }
+opus-pure = "0.2.5"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "http2", "stream"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+sha2 = "0.10.9"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 thiserror = "2.0.21"
