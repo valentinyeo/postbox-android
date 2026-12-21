@@ -1,0 +1,71 @@
+{
+  "project": "postbox-android",
+  "updated": "2026-12-21",
+  "decisions": [
+    {
+      "id": "board",
+      "decision": "Work is tracked on Hypertask board 14067 under the label Postbox Android.",
+      "source": "PORU-86"
+    },
+    {
+      "id": "ship-lane",
+      "decision": "Ship lane is fast-pr: every change lands through a pull request that GitHub Actions builds and tests.",
+      "source": ".ship-lane"
+    },
+    {
+      "id": "no-local-builds",
+      "decision": "Never run Gradle, cargo, rustc, rustfmt, rustup or Android emulators on the shared VPS. GitHub Actions on ubuntu-24.04 compiles, tests and packages everything.",
+      "source": "PORU-86"
+    },
+    {
+      "id": "stack",
+      "decision": "Native Kotlin with Jetpack Compose and Material 3 for UI, backed by the thin Rust UniFFI crate rust/postbox-ffi that reuses postbox-core, postbox-hub and postbox-store from postbox-rs at a pinned git revision.",
+      "source": "PORU-86"
+    },
+    {
+      "id": "postbox-rs-pin",
+      "decision": "postbox-rs is pinned to rev 40d1025433c0072840e63f885eab7faeb554557f. Bump it in one commit together with any FFI changes the new revision needs.",
+      "source": "rust/postbox-ffi/Cargo.toml"
+    },
+    {
+      "id": "uniffi-version",
+      "decision": "UniFFI 0.29.5, not 0.28. The 0.28 proc macros emit a bare #[no_mangle], which edition 2024 rejects as an unsafe attribute; 0.29 emits #[unsafe(no_mangle)]. The bindgen CLI sits behind the cli feature so Android builds do not compile it.",
+      "source": "PORU-86 scaffold"
+    },
+    {
+      "id": "layout",
+      "decision": "v2 Unified Feed First: one full-height chat feed, zero top filter pills, a 4-icon bottom bar (Inbox, Accounts, Hibernated, Archived). Accounts opens a Material 3 bottom sheet with Unified Inbox (All live accounts) and each account.",
+      "source": "v2 wireframe"
+    },
+    {
+      "id": "providers-v1",
+      "decision": "Live v1 providers: WhatsApp business and personal, Slack across multiple workspaces, Telegram and Signal. SMS stays hidden in the UI and in the FFI lists until the Hub ships it.",
+      "source": "PORU-86"
+    },
+    {
+      "id": "credentials",
+      "decision": "The Hub URL and Bearer token are sealed with an Android Keystore AES-256-GCM key and stored in SharedPreferences. Plain http is allowed only for 127.0.0.1, matching postbox-hub Endpoint::parse.",
+      "source": "app/src/main/java/dev/postbox/android/data/HubCredentialStore.kt"
+    },
+    {
+      "id": "user-agent",
+      "decision": "Android Hub traffic should identify as User-Agent: postbox-android. Known gap: postbox-hub HubClient at the pinned revision hardcodes Postbox/1.0, so the header needs an upstream postbox-hub change before the Android client can send it.",
+      "source": "postbox-hub request.rs USER_AGENT"
+    },
+    {
+      "id": "voice-notes",
+      "decision": "Voice notes are recorded and sent as Ogg Opus.",
+      "source": "PORU-86"
+    },
+    {
+      "id": "themes",
+      "decision": "Zinc Dark (default), AMOLED and Light palettes copy postbox-ui theme.rs exactly and must keep WCAG AA (>= 4.5) contrast, enforced by PostboxThemeContrastTest.",
+      "source": "postbox-ui theme.rs"
+    },
+    {
+      "id": "zero-comments",
+      "decision": "Zero code comments in .kt, .kts and .rs files, enforced in CI by tools/check-no-comments.mjs.",
+      "source": "PORU-86"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+keystore.properties
+*.jks
+*.keystore
+/*.apk
+rust/target/
+ffi-out/
+app/src/main/jniLibs/
+app/src/main/java/dev/postbox/android/ffi/
+formal/states/
+formal/*_TTrace_*.tla

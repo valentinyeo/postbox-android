@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "dev.postbox.android.ffi"
+cdylib_name = "postbox_ffi"
+android = true
