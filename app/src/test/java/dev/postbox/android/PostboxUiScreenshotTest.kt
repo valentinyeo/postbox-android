@@ -11,6 +11,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
@@ -121,11 +124,11 @@ class PostboxUiScreenshotTest {
         compose.onNodeWithTag(ConnectTags.THEME).assertIsDisplayed()
         compose.onNodeWithTag(ConnectTags.URL).performTextInput("http://hub.example.invalid")
         compose.onNodeWithTag(ConnectTags.TOKEN).performTextInput("test-token")
-        compose.onAllNodesWithText("test-token").assertCountEquals(0)
+        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
         compose.onNodeWithContentDescription("Show token").performClick()
-        compose.onAllNodesWithText("test-token").assertCountEquals(1)
+        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
         compose.onNodeWithContentDescription("Hide token").performClick()
-        compose.onAllNodesWithText("test-token").assertCountEquals(0)
+        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
         compose.onNodeWithTag(ConnectTags.CONNECT).performClick()
         compose.onNodeWithTag(ConnectTags.ERROR).assertIsDisplayed()

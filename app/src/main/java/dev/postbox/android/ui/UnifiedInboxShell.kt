@@ -43,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -281,6 +282,13 @@ private fun InboxBottomBar(selected: InboxTab, onSelect: (InboxTab) -> Unit) {
                 onClick = { onSelect(tab) },
                 icon = { Icon(tabIcon(tab), contentDescription = null) },
                 label = { Text(tab.label) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = rgb(palette.foreground),
+                    selectedTextColor = rgb(palette.foreground),
+                    indicatorColor = rgb(palette.accent),
+                    unselectedIconColor = rgb(palette.mutedForeground),
+                    unselectedTextColor = rgb(palette.mutedForeground),
+                ),
                 modifier = Modifier.testTag(InboxTags.tab(tab)),
             )
         }
