@@ -10,15 +10,12 @@ Nothing builds on the VPS. Every check reads artifacts from the GitHub Actions r
 ## 1. Find the run and download its artifacts
 
 ```bash
-sha=$(git rev-parse HEAD)
-run=$(gh run list -R valentinyeo/postbox-android --workflow ci.yml --commit "$sha" --json databaseId,status,conclusion -q '.[0].databaseId')
-gh run watch -R valentinyeo/postbox-android "$run" --exit-status
-out=$(mktemp -d)
-gh run download -R valentinyeo/postbox-android "$run" -n postbox-android-debug-apk -n postbox-android-test-reports -n postbox-ffi-android -D "$out"
-find "$out" -maxdepth 4 | sort
+bash .agents/skills/verify/scripts/verify-ci.sh
 ```
 
-A run that is not green fails verification. Read the failing step log with `gh run view "$run" --log-failed`.
+Pass an explicit commit with `bash .agents/skills/verify/scripts/verify-ci.sh <commit-sha>`, or keep the downloaded artifacts in a chosen folder with `--out <dir>`. The script reads the check-runs REST endpoint for the commit, finds the latest successful `CI` run, downloads `postbox-android-debug-apk`, `postbox-android-test-reports` and `postbox-ffi-android`, and checks the APK, FFI files, JUnit XML, PASS notes and required PNGs. It prints `VERIFY_OK sha=<sha> run=<run_id> out=<out>` and keeps `$out` so screenshots can be inspected.
+
+A check run that is not completed and successful, or a missing required file, fails verification. Never use `gh run watch`.
 
 ## 2. Rust FFI tests
 

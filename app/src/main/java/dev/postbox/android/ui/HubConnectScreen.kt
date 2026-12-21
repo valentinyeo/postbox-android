@@ -82,7 +82,12 @@ fun HubConnectScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Postbox", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Postbox",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = rgb(palette.foreground),
+            )
             Spacer(Modifier.weight(1f))
             AssistChip(
                 onClick = onCycleTheme,
