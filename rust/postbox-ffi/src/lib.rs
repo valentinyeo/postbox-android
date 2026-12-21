@@ -882,7 +882,6 @@ fn unix_now() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,7 +1124,10 @@ mod tests {
     }
 
     fn empty_chats() -> (&'static str, String) {
-        ("GET /v1/wazig/chats", http("200 OK", "application/json", "[]"))
+        (
+            "GET /v1/wazig/chats",
+            http("200 OK", "application/json", "[]"),
+        )
     }
 
     fn connected(routes: Vec<(&'static str, String)>) -> (Arc<PostboxEngine>, Requests) {
