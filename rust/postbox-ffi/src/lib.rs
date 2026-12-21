@@ -222,6 +222,7 @@ async fn fetch_chats(endpoint: Endpoint, token: String) -> Result<Vec<HubChat>, 
     Ok(chats)
 }
 
+#[allow(deprecated)]
 fn install_crypto_provider() {
     CRYPTO_PROVIDER.call_once(|| {
         let provider = rustls::crypto::ring::default_provider();
