@@ -11,7 +11,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
@@ -124,11 +126,16 @@ class PostboxUiScreenshotTest {
         compose.onNodeWithTag(ConnectTags.THEME).assertIsDisplayed()
         compose.onNodeWithTag(ConnectTags.URL).performTextInput("http://hub.example.invalid")
         compose.onNodeWithTag(ConnectTags.TOKEN).performTextInput("test-token")
-        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        assertTrue(renderedTexts(ConnectTags.TOKEN).contains("\u2022".repeat(10)))
+        assertFalse(renderedTexts(ConnectTags.TOKEN).contains("test-token"))
         compose.onNodeWithContentDescription("Show token").performClick()
-        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+        compose.onNodeWithContentDescription("Hide token").assertIsDisplayed()
+        assertTrue(renderedTexts(ConnectTags.TOKEN).contains("test-token"))
+        assertFalse(renderedTexts(ConnectTags.TOKEN).contains("\u2022".repeat(10)))
         compose.onNodeWithContentDescription("Hide token").performClick()
-        compose.onNodeWithTag(ConnectTags.TOKEN).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        compose.onNodeWithContentDescription("Show token").assertIsDisplayed()
+        assertTrue(renderedTexts(ConnectTags.TOKEN).contains("\u2022".repeat(10)))
+        assertFalse(renderedTexts(ConnectTags.TOKEN).contains("test-token"))
 
         compose.onNodeWithTag(ConnectTags.CONNECT).performClick()
         compose.onNodeWithTag(ConnectTags.ERROR).assertIsDisplayed()
@@ -140,6 +147,13 @@ class PostboxUiScreenshotTest {
         compose.onNodeWithTag(ConnectTags.CONNECT).performClick()
         compose.onAllNodesWithTag(ConnectTags.ERROR).assertCountEquals(0)
         report("hub-connect", "insecure http rejected with inline banner", "token masked until toggled", "https accepted")
+    }
+
+    private fun renderedTexts(tag: String): List<String> {
+        val layouts = mutableListOf<TextLayoutResult>()
+        val action = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action
+        action?.invoke(layouts)
+        return layouts.map { it.layoutInput.text.text }
     }
 
     @Test
