@@ -16,10 +16,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.outlined.AllInbox
@@ -30,7 +27,6 @@ import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Snooze
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -39,7 +35,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -58,7 +53,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +60,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.postbox.android.InboxUiState
 import dev.postbox.android.Notice
+import dev.postbox.android.SettingsActions
+import dev.postbox.android.SettingsUiState
 import dev.postbox.android.UndoArchive
 import dev.postbox.android.data.AccountFilter
 import dev.postbox.android.data.AccountSummary
@@ -169,6 +165,8 @@ fun UnifiedInboxShell(
     dictationLanguage: DictationLanguage = DictationLanguage.Auto,
     avatars: Map<String, ByteArray> = emptyMap(),
     zone: ZoneId = ZoneId.systemDefault(),
+    settings: SettingsUiState = SettingsUiState(),
+    settingsActions: SettingsActions = SettingsActions(),
 ) {
     var accountsOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -259,6 +257,8 @@ fun UnifiedInboxShell(
             dictationLanguage = dictationLanguage,
             hubUrl = state.hubUrl,
             coreVersion = state.coreVersion,
+            settings = settings,
+            settingsActions = settingsActions,
             onThemeChange = actions.onThemeChange,
             onDictationLanguageChange = actions.onDictationLanguageChange,
             onDismiss = { settingsOpen = false },
@@ -406,94 +406,6 @@ private fun EmptyState(tab: InboxTab, unreadOnly: Boolean, modifier: Modifier = 
         Icon(Icons.Outlined.AllInbox, contentDescription = null, tint = rgb(palette.mutedForeground))
         Spacer(Modifier.height(12.dp))
         Text(message, color = rgb(palette.mutedForeground), style = MaterialTheme.typography.bodyLarge)
-    }
-}
-
-@Composable
-private fun SettingsSheet(
-    theme: ThemeMode,
-    dictationLanguage: DictationLanguage,
-    hubUrl: String,
-    coreVersion: String,
-    onThemeChange: (ThemeMode) -> Unit,
-    onDictationLanguageChange: (DictationLanguage) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val palette = LocalPostboxPalette.current
-    TriageSheet(onDismiss = onDismiss) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 24.dp)
-                .testTag(InboxTags.SETTINGS_SHEET),
-        ) {
-            Text(
-                "Theme",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = rgb(palette.foreground),
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-            )
-            ThemeMode.entries.forEach { mode ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .selectable(selected = mode == theme, onClick = { onThemeChange(mode) }, role = Role.RadioButton)
-                        .padding(horizontal = 20.dp, vertical = 8.dp)
-                        .testTag(InboxTags.themeOption(mode)),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = mode == theme, onClick = null)
-                    Spacer(Modifier.width(12.dp))
-                    Text(mode.label, color = rgb(palette.foreground))
-                }
-            }
-            HorizontalDivider(color = rgb(palette.border), modifier = Modifier.padding(vertical = 8.dp))
-            Text(
-                "Dictation language",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = rgb(palette.foreground),
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
-            DictationLanguage.entries.forEach { lang ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .selectable(
-                            selected = lang == dictationLanguage,
-                            onClick = { onDictationLanguageChange(lang) },
-                            role = Role.RadioButton,
-                        )
-                        .padding(horizontal = 20.dp, vertical = 6.dp)
-                        .testTag(InboxTags.dictationLanguageOption(lang)),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = lang == dictationLanguage, onClick = null)
-                    Spacer(Modifier.width(12.dp))
-                    Text(lang.label, color = rgb(palette.foreground))
-                }
-            }
-            if (hubUrl.isNotEmpty()) {
-                HorizontalDivider(color = rgb(palette.border), modifier = Modifier.padding(vertical = 8.dp))
-                Text(
-                    "Hub",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = rgb(palette.mutedForeground),
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                )
-                Text(hubUrl, color = rgb(palette.foreground), modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-            }
-            if (coreVersion.isNotEmpty()) {
-                Text(
-                    coreVersion,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = rgb(palette.mutedForeground),
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                )
-            }
-        }
     }
 }
 

@@ -4,5 +4,6 @@
     <cache-path name="shared_media" path="shared_media/" />
     <cache-path name="camera_captures" path="camera_captures/" />
     <cache-path name="staged_attachments" path="staged_attachments/" />
+    <cache-path name="updates" path="updates/" />
     <files-path name="app_files" path="." />
 </paths>

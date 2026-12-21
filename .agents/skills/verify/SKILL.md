@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), chat threads (WhatsApp bubbles, quoted replies, reactions, Slack flat rows, Slack thread sheet with broadcast toggle, message actions sheet, floating pill composer), multi-attachment media grids, MediaLightbox, Telegram 502/410 error cards, native Ogg Opus voice notes with speed toggle and transcript expansion, Hub transcription and dictation, SSE live sync, local FTS search, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
+description: Prove a Postbox Android build works by pulling the CI debug APK, Robolectric screenshots and test reports, then checking Hub Connect, the Unified Inbox (zero top pills, 4-icon bottom bar), the Accounts sheet, SMS hiding, inbox triage (swipe archive with Undo, hibernate presets, Wake now, pins, archive forever), chat threads (WhatsApp bubbles, quoted replies, reactions, Slack flat rows, Slack thread sheet with broadcast toggle, message actions sheet, floating pill composer), multi-attachment media grids, MediaLightbox, Telegram 502/410 error cards, native Ogg Opus voice notes with speed toggle and transcript expansion, Hub transcription and dictation, SSE live sync, local FTS search, MessagingStyle notifications with Direct Reply and Mark as read, WorkManager background sync, the Settings update card and signed release APK updater, WCAG theme tokens and the Rust FFI tests. Use before calling any Postbox Android change done.
 ---
 
 # Verify a Postbox Android build
@@ -16,6 +16,8 @@ bash .agents/skills/verify/scripts/verify-ci.sh
 Pass an explicit commit with `bash .agents/skills/verify/scripts/verify-ci.sh <commit-sha>`, or keep the downloaded artifacts in a chosen folder with `--out <dir>`. The script reads the check-runs REST endpoint for the commit, finds the latest successful `CI` run, downloads `postbox-android-debug-apk`, `postbox-android-test-reports` and `postbox-ffi-android`, and checks the APK, FFI files, JUnit XML, PASS notes and required PNGs. It prints `VERIFY_OK sha=<sha> run=<run_id> out=<out>` and keeps `$out` so screenshots can be inspected.
 
 A check run that is not completed and successful, or a missing required file, fails verification. Never use `gh run watch`.
+
+`bash .agents/skills/verify/scripts/verify-ci.sh [sha]` does steps 1 to 4 except the eye check: it waits for the run, downloads the three artifacts, and fails on a missing or failing JUnit file, a missing screenshot, a non-`PASS` note line, a missing FFI file or a missing debug APK. Set `VERIFY_DIR=<folder>` to check artifacts you already downloaded. A green script still leaves the eye check in step 4 to you.
 
 ## 2. Rust FFI tests
 
@@ -35,9 +37,10 @@ app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.ChatThreadScre
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.MediaAndVoiceScreenTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.InboxTriageViewModelTest.xml
 app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.LiveSyncTest.xml
+app/build/test-results/testDebugUnitTest/TEST-dev.postbox.android.NotificationAndUpdateTest.xml
 ```
 
-Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `ChatThreadScreenTest` drives WhatsApp bubbles, quoted reply cards, reactions, the floating pill composer with reply banner, draft restore and clear on send, failed-message resend, Slack flat rows, the Slack thread sheet with broadcast toggle, and the message actions + emoji picker sheets. `MediaAndVoiceScreenTest` drives multi-attachment image grids with `+N` overflow badge, video/document cards, full-screen `MediaLightbox`, Telegram 502 retryable and 410 Gone non-retryable error cards, voice note `1x -> 1.5x -> 2x` speed toggle, expandable transcript + summary, live recording waveform bar, composer dictation with Settings language selector, and staged attachment sending. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes.
+Each file must show `failures="0" errors="0"` and a nonzero `tests` count. The sources sit next to each other in `app/src/test/java/dev/postbox/android/`. `ChatThreadScreenTest` drives WhatsApp bubbles, quoted reply cards, reactions, the floating pill composer with reply banner, draft restore and clear on send, failed-message resend, Slack flat rows, the Slack thread sheet with broadcast toggle, and the message actions + emoji picker sheets. `MediaAndVoiceScreenTest` drives multi-attachment image grids with `+N` overflow badge, video/document cards, full-screen `MediaLightbox`, Telegram 502 retryable and 410 Gone non-retryable error cards, voice note `1x -> 1.5x -> 2x` speed toggle, expandable transcript + summary, live recording waveform bar, composer dictation with Settings language selector, and staged attachment sending. `InboxTriageViewModelTest` drives archive with Undo, hibernate presets, wake times, workspace hibernation, pins, archive forever and search through the ViewModel. `LiveSyncTest` covers the hibernate presets, the SSE reducer and backoff ladder, and the avatar lanes. `NotificationAndUpdateTest` proves notifications fire for active inbox chats and never for archived, archived-forever, hibernated (chat or workspace), `fromMe` or deleted messages; that the `postbox_messages` channel carries a `MessagingStyle` notification with sender, chat title, provider label, Reply (RemoteInput) and Mark as read actions; that the tap intent opens `MainActivity` with the exact `provider`, `account_id` and `chat_id`; that Direct Reply with one `client_id` sends once, marks the chat read and updates the notification; that background sync posts once per new message, cancels on hibernate or archive, and schedules every 15 minutes on a connected network; that `UpdateManifestParser` reads `postbox-android-update.json`, compares `versionCode` and rejects malformed SHA-256 values; that a tampered APK download is rejected and deleted from `cacheDir/updates/`; and that Settings shows the update card.
 
 ## 4. Look at every screenshot
 
@@ -64,6 +67,7 @@ app/build/reports/postbox-m1/chat-media-grid.png
 app/build/reports/postbox-m1/media-lightbox.png
 app/build/reports/postbox-m1/chat-voice-note.png
 app/build/reports/postbox-m1/chat-telegram-media-error.png
+app/build/reports/postbox-m1/settings-update-and-sync.png
 app/build/reports/postbox-m1/*.txt
 ```
 
@@ -89,15 +93,21 @@ Open each PNG with the Read tool and check it by eye:
 - Voice note: Telegram thread showing an inline voice card with play/pause button, interactive 32-bar waveform, `2x` speed toggle pill, expanded Transcript section with Summary + transcript text + Copy transcript button, and a live recording waveform bar in the composer.
 - Telegram media error: Telegram thread showing a compact error card reading "Media unavailable on Hub" with `HTTP 502` and a `Retry` button, above a second expired card reading "Media expired" and "410 Gone · Not retryable" with no Retry button.
 
+- Settings update and sync: the Theme and Dictation language groups, then "Notifications and sync" with a "Notifications are off" row and an "Allow" button, a "Background sync" switch that is on ("Checks your Hub every 15 minutes") and a "Live connection" switch that is off ("Instant messages, uses more battery"), then "App updates" with "Postbox 0.5.41" and a card reading "Update available", "Version 0.5.42", the notes "Direct Reply notifications" and a "Download and install" button, then the Hub URL.
+
 Every `.txt` note must contain only `PASS` lines.
 
 ## 5. Theme tokens
 
 The hex values in `app/src/main/java/dev/postbox/android/ui/theme/PostboxTheme.kt` must match `crates/postbox-ui/src/theme.rs` in postbox-rs at the pinned revision. Provider badge colors must match `crates/postbox-ui/src/desktop.rs`. `PostboxThemeContrastTest` fails the build when any pair drops below 4.5.
 
-## 6. Optional: on the shared QA phone
+## 6. Release workflow
 
-Only when the phone is reachable (`adb devices` lists it) and nobody else is using it. Run `adb install -r "$out/app-debug.apk"`, launch `dev.postbox.android.debug/dev.postbox.android.MainActivity` and take a screenshot with `adb exec-out screencap -p`. Without a Hub you can only check the Hub Connect screen. Never enter a real token on the shared device.
+`.github/workflows/release.yml` runs on every push to `main` and on `workflow_dispatch`. After a merge, run `gh run list -R valentinyeo/postbox-android --workflow release.yml -L 1`. When the four `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` secrets exist, the run signs the APK and publishes `postbox-android.apk` and `postbox-android-update.json` to the `android-latest` release. Check the manifest with `curl -sL https://github.com/valentinyeo/postbox-android/releases/download/android-latest/postbox-android-update.json | jq .` and confirm its `sha256` matches `sha256sum` of the published APK. Without the secrets, a push builds an unsigned APK as a workflow artifact, logs a notice and leaves `android-latest` untouched; a manual dispatch fails.
+
+## 7. Optional: on the shared QA phone
+
+Only when the phone is reachable (`adb devices` lists it) and nobody else is using it. Run `adb install -r "$out/app-debug.apk"`, launch `dev.postbox.android.debug/dev.postbox.android.MainActivity` and take a screenshot with `adb exec-out screencap -p`. Without a Hub you can only check the Hub Connect screen. Never enter a real token on the shared device. On Android 13 and later, the first launch has notifications off until you tap Allow in Settings.
 
 ## Pass bar
 
