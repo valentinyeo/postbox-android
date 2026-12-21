@@ -158,7 +158,7 @@ class LiveSyncTest {
             )
         }
         val slack = PostboxFixtures.chats.first { it.title == "design-review" }
-        val manager = AvatarCacheManager(repository, backgroundScope, StandardTestDispatcher(testScheduler), listOf(1_000, 2_000))
+        val manager = AvatarCacheManager(repository, this, StandardTestDispatcher(testScheduler), listOf(1_000, 2_000))
 
         manager.request(listOf(slack, slack))
         advanceUntilIdle()
@@ -178,7 +178,7 @@ class LiveSyncTest {
             }
         }
         val chat = PostboxFixtures.chats.first()
-        val manager = AvatarCacheManager(repository, backgroundScope, StandardTestDispatcher(testScheduler))
+        val manager = AvatarCacheManager(repository, this, StandardTestDispatcher(testScheduler))
         manager.request(listOf(chat))
         advanceUntilIdle()
         manager.request(listOf(chat))

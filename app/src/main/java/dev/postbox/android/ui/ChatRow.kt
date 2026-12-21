@@ -33,9 +33,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxDefaults
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -110,7 +110,10 @@ fun InboxChatRow(
 
 @Composable
 private fun SwipeArchiveRow(chat: ChatItem, onArchive: (ChatItem) -> Unit, content: @Composable () -> Unit) {
-    val state = rememberSwipeToDismissBoxState()
+    val positionalThreshold = SwipeToDismissBoxDefaults.positionalThreshold
+    val state = remember(chat.key, positionalThreshold) {
+        SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, positionalThreshold)
+    }
     SwipeToDismissBox(
         state = state,
         backgroundContent = { ArchiveBackground(state.dismissDirection == SwipeToDismissBoxValue.EndToStart) },

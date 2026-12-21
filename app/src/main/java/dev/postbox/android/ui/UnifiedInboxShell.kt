@@ -302,25 +302,29 @@ private fun InboxTopBar(
             .testTag(InboxTags.TOP_BAR),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = rgb(palette.foreground),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).testTag(InboxTags.TITLE),
-        )
-        Spacer(Modifier.width(8.dp))
-        Box(
-            Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(rgb(if (hubOnline) HUB_ONLINE else palette.mutedForeground))
-                .testTag(InboxTags.HUB_STATUS)
-                .semantics { contentDescription = if (hubOnline) "Hub connected" else "Hub offline" },
-        )
-        Spacer(Modifier.weight(1f))
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = rgb(palette.foreground),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false).testTag(InboxTags.TITLE),
+            )
+            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(rgb(if (hubOnline) HUB_ONLINE else palette.mutedForeground))
+                    .testTag(InboxTags.HUB_STATUS)
+                    .semantics { contentDescription = if (hubOnline) "Hub connected" else "Hub offline" },
+            )
+        }
         IconButton(onClick = onOpenSearch, modifier = Modifier.testTag(InboxTags.SEARCH)) {
             Icon(Icons.Outlined.Search, contentDescription = "Search", tint = rgb(palette.foreground))
         }
