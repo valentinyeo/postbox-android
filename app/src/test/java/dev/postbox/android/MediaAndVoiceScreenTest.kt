@@ -222,12 +222,12 @@ class MediaAndVoiceScreenTest {
         compose.onNodeWithTag(InboxTags.chatRow(slackChat)).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(MediaTags.grid("1733135000.000100")).assertIsDisplayed()
-        compose.onNodeWithTag(MediaTags.overflowBadge("1733135000.000100")).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.grid("1733135000.000100"), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.overflowBadge("1733135000.000100"), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("+1", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(MediaTags.videoCard("1733135100.000200")).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.videoCard("1733135100.000200"), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("0:24", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(MediaTags.fileCard("1733135200.000300", null)).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.fileCard("1733135200.000300", null), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Q4-Design-Spec.pdf", useUnmergedTree = true).assertIsDisplayed()
         capture("chat-media-grid")
 
@@ -306,22 +306,22 @@ class MediaAndVoiceScreenTest {
         compose.onNodeWithTag(InboxTags.chatRow(tgChat)).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(MediaTags.errorCard("tg-img-502", null)).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.errorCard("tg-img-502", null), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Media unavailable on Hub", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("HTTP 502", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(MediaTags.retryButton("tg-img-502", null)).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.retryButton("tg-img-502", null), useUnmergedTree = true).assertIsDisplayed()
 
-        compose.onNodeWithTag(MediaTags.errorCard("tg-img-410", null)).assertIsDisplayed()
-        compose.onNodeWithTag(MediaTags.goneBadge("tg-img-410", null)).assertIsDisplayed()
-        compose.onAllNodesWithTag(MediaTags.retryButton("tg-img-410", null)).assertCountEquals(0)
+        compose.onNodeWithTag(MediaTags.errorCard("tg-img-410", null), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag(MediaTags.goneBadge("tg-img-410", null), useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithTag(MediaTags.retryButton("tg-img-410", null), useUnmergedTree = true).assertCountEquals(0)
         capture("chat-telegram-media-error")
 
         recover502 = true
-        compose.onNodeWithTag(MediaTags.retryButton("tg-img-502", null)).performClick()
+        compose.onNodeWithTag(MediaTags.retryButton("tg-img-502", null), useUnmergedTree = true).performClick()
         compose.waitForIdle()
 
-        compose.onAllNodesWithTag(MediaTags.errorCard("tg-img-502", null)).assertCountEquals(0)
-        compose.onNodeWithTag(MediaTags.imageTile("tg-img-502", 0)).assertIsDisplayed()
+        compose.onAllNodesWithTag(MediaTags.errorCard("tg-img-502", null), useUnmergedTree = true).assertCountEquals(0)
+        compose.onNodeWithTag(MediaTags.imageTile("tg-img-502", 0), useUnmergedTree = true).assertIsDisplayed()
         report(
             "chat-telegram-media-error",
             "Telegram 502 renders compact error card with HTTP 502 and Retry button",
@@ -370,28 +370,28 @@ class MediaAndVoiceScreenTest {
         compose.onNodeWithTag(InboxTags.chatRow(tgChat)).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(VoiceTags.card("tg-voice-1")).assertIsDisplayed()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1x")
+        compose.onNodeWithTag(VoiceTags.card("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1x")
 
-        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
         assertTrue(fakeAudio.playing)
         assertEquals(oggFile.absolutePath, fakeAudio.loadedPath)
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1.5x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1.5x")
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("2x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("2x")
 
-        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.transcriptBox("tg-voice-1")).assertIsDisplayed()
+        compose.onNodeWithTag(VoiceTags.transcriptBox("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText(cachedTranscript.summary!!, useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText(cachedTranscript.text, useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(VoiceTags.copyTranscript("tg-voice-1")).assertIsDisplayed()
+        compose.onNodeWithTag(VoiceTags.copyTranscript("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
 
         model.voiceRecorder.injectRecordingStateForTest(
             VoiceRecordingState.Recording(
@@ -409,18 +409,18 @@ class MediaAndVoiceScreenTest {
         compose.onNodeWithTag(ComposerTags.RECORDING_WAVEFORM).assertIsDisplayed()
         capture("chat-voice-note")
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1x")
         assertTrue(PlaybackSpeed.X1_5 in fakeAudio.appliedSpeeds)
         assertTrue(PlaybackSpeed.X2 in fakeAudio.appliedSpeeds)
 
-        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        compose.onAllNodesWithTag(VoiceTags.transcriptBox("tg-voice-1")).assertCountEquals(0)
+        compose.onAllNodesWithTag(VoiceTags.transcriptBox("tg-voice-1"), useUnmergedTree = true).assertCountEquals(0)
 
         fakeAudio.posMs = 5_500L
-        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1")).performClick()
+        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1"), useUnmergedTree = true).performClick()
         compose.waitForIdle()
         assertFalse(fakeAudio.playing)
         assertEquals(5_500L, repo.getVoicePositionMs(tgChat, "tg-voice-1").getOrThrow())
