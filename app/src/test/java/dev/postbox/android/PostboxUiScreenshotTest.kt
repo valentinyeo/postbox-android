@@ -576,6 +576,7 @@ class PostboxUiScreenshotTest {
         File(reports, "$name.txt").writeText(checks.joinToString("\n", postfix = "\n") { "PASS $it" })
     }
 
+
     private fun capture(name: String) {
         val root = compose.onRoot()
         val view = (checkNotNull(root.fetchSemanticsNode().root) as ViewRootForTest).view.rootView

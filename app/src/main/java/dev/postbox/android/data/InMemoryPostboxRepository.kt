@@ -4,16 +4,31 @@ const val MAX_PINS = 16
 
 data class FixtureMessage(val chatKey: String, val msgId: String, val sender: String, val body: String)
 
+data class RecordedReaction(
+    val chatKey: String,
+    val msgId: String,
+    val emoji: String,
+    val remove: Boolean,
+)
+
 class InMemoryPostboxRepository(
     chats: List<ChatItem> = PostboxFixtures.chats,
     private val accounts: List<AccountSummary> = PostboxFixtures.accounts,
     private val messages: List<FixtureMessage> = PostboxFixtures.messages,
+    initialThreadMessages: Map<String, List<MessageItem>> = PostboxFixtures.threadMessages,
 ) : PostboxRepository {
     private val chats = chats.associateBy { it.key }.toMutableMap()
     private val chatWakes = mutableMapOf<String, Long>()
     private val workspaceWakes = mutableMapOf<String, Long>()
     private val drafts = mutableMapOf<String, String>()
+    private val threadStore = initialThreadMessages.mapValues { (_, list) -> list.toMutableList() }.toMutableMap()
+    private val sentByClientId = mutableMapOf<String, SendResult>()
+    private var nextSeq = 100
     private var hubUrl: String? = null
+
+    val recordedReactions: MutableList<RecordedReaction> = mutableListOf()
+    val markedReadChatKeys: MutableList<String> = mutableListOf()
+    var failNextSend: Boolean = false
 
     override fun validate(credentials: HubCredentials): Result<String> =
         when (val check = HubConfigValidator.validate(credentials.hubUrl, credentials.bearerToken)) {
@@ -125,6 +140,136 @@ class InMemoryPostboxRepository(
     override fun fetchAvatar(chat: ChatItem): Result<AvatarState> =
         if (hubUrl == null) hubMissing() else Result.success(AvatarState.Missing)
 
+    override fun loadMessages(chat: ChatItem, limit: Int, beforeId: String?): Result<List<MessageItem>> {
+        val list = threadStore[chat.key].orEmpty()
+        val cut = if (beforeId.isNullOrEmpty()) {
+            list
+        } else {
+            val idx = list.indexOfFirst { it.msgId == beforeId }
+            if (idx > 0) list.subList(0, idx) else emptyList()
+        }
+        val page = cut.takeLast(limit.coerceAtLeast(1))
+        return Result.success(ThreadHelpers.resolveQuotedMessages(page))
+    }
+
+    override fun sendTextMessage(
+        chat: ChatItem,
+        text: String,
+        replyToId: String?,
+        threadTs: String?,
+        replyBroadcast: Boolean,
+        clientId: String,
+    ): Result<SendResult> {
+        sentByClientId[clientId]?.let { return Result.success(it) }
+        if (text.isBlank()) {
+            return Result.failure(PostboxException(PostboxErrorKind.Internal, "message text cannot be empty"))
+        }
+        val targetReply = threadTs?.takeIf { it.isNotEmpty() } ?: replyToId?.takeIf { it.isNotEmpty() }
+        if (replyBroadcast && (chat.provider != ProviderKind.Slack || targetReply == null)) {
+            return Result.failure(PostboxException(PostboxErrorKind.Internal, "reply_broadcast requires a Slack thread"))
+        }
+        drafts.remove(chat.key)
+        val bucket = threadStore.getOrPut(chat.key) { mutableListOf() }
+        val ts = if (chat.provider == ProviderKind.Slack) {
+            "1733134200.%06d".format(nextSeq)
+        } else {
+            "2026-12-02T10:%02d:00Z".format((nextSeq % 59).coerceAtLeast(1))
+        }
+        if (failNextSend) {
+            failNextSend = false
+            val failed = MessageItem(
+                provider = chat.provider,
+                accountId = chat.accountId,
+                chatId = chat.chatId,
+                msgId = clientId,
+                senderId = "me",
+                senderName = "You",
+                fromMe = true,
+                ts = ts,
+                body = text,
+                replyToId = targetReply,
+                replyBroadcast = replyBroadcast,
+                readStatus = MessageReadStatus.Failed,
+                clientId = clientId,
+            )
+            bucket.removeAll { it.msgId == clientId || it.clientId == clientId }
+            bucket += failed
+            return Result.failure(PostboxException(PostboxErrorKind.Hub, "hub temporarily unavailable"))
+        }
+        nextSeq += 1
+        val serverId = if (chat.provider == ProviderKind.Slack) ts else "srv-$nextSeq"
+        val confirmed = MessageItem(
+            provider = chat.provider,
+            accountId = chat.accountId,
+            chatId = chat.chatId,
+            msgId = serverId,
+            senderId = "me",
+            senderName = "You",
+            fromMe = true,
+            ts = ts,
+            body = text,
+            replyToId = targetReply,
+            replyBroadcast = replyBroadcast,
+            readStatus = MessageReadStatus.Sent,
+            clientId = clientId,
+        )
+        bucket.removeAll { it.msgId == clientId || it.clientId == clientId }
+        bucket += confirmed
+        chats[chat.key]?.let { existing ->
+            chats[chat.key] = existing.copy(lastMessageTs = ts, lastMessagePreview = text)
+        }
+        val resolved = ThreadHelpers.resolveQuotedMessages(bucket).last { it.msgId == serverId }
+        val result = SendResult(clientId, serverId, ts, "sent", resolved)
+        sentByClientId[clientId] = result
+        return Result.success(result)
+    }
+
+    override fun reactToMessage(chat: ChatItem, msgId: String, emoji: String, remove: Boolean): Result<Unit> {
+        val bucket = threadStore[chat.key] ?: return notCached("chat")
+        val idx = bucket.indexOfFirst { it.msgId == msgId }
+        if (idx < 0) return notCached("message")
+        val wireEmoji = if (chat.provider != ProviderKind.Slack && remove) "" else emoji
+        val wireRemove = chat.provider == ProviderKind.Slack && remove
+        recordedReactions += RecordedReaction(chat.key, msgId, wireEmoji, wireRemove)
+        val current = bucket[idx]
+        val updated = ThreadHelpers.applyReaction(current.reactions, chat.provider, emoji, remove)
+        bucket[idx] = current.copy(reactions = updated)
+        return Result.success(Unit)
+    }
+
+    override fun deleteMessage(chat: ChatItem, msgId: String): Result<Unit> {
+        val bucket = threadStore[chat.key] ?: return notCached("chat")
+        val idx = bucket.indexOfFirst { it.msgId == msgId }
+        if (idx < 0) return notCached("message")
+        bucket[idx] = bucket[idx].copy(deleted = true, body = "", reactions = emptyList())
+        return Result.success(Unit)
+    }
+
+    override fun markChatRead(chat: ChatItem, latestMsgId: String?): Result<Unit> {
+        markedReadChatKeys += chat.key
+        chats[chat.key]?.let { existing ->
+            chats[chat.key] = existing.copy(unreadCount = 0)
+        }
+        return Result.success(Unit)
+    }
+
+    override fun fetchSlackPermalink(chat: ChatItem, msgTs: String): Result<String> {
+        if (chat.provider != ProviderKind.Slack) {
+            return Result.failure(PostboxException(PostboxErrorKind.Internal, "Slack permalink is only for Slack chats"))
+        }
+        val channelId = chat.chatId.removePrefix("slack:").substringAfter(':', chat.chatId)
+        val digits = msgTs.replace(".", "")
+        val base = if (chat.accountId == "T001") "https://acme.slack.com" else "https://app.slack.com"
+        val msg = threadStore[chat.key]?.firstOrNull { it.msgId == msgTs }
+        val rootId = msg?.replyToId?.takeIf { it.isNotEmpty() && it != msgTs }
+        val url = if (rootId != null) {
+            "$base/archives/$channelId/p$digits?thread_ts=$rootId&cid=$channelId"
+        } else {
+            "$base/archives/$channelId/p$digits"
+        }
+        return Result.success(url)
+    }
+
     override fun coreVersion(): String = "in-memory fixtures"
 
     private fun shaped(nowUnix: Long): List<ChatItem> = chats.values.map { chat ->
@@ -179,6 +324,165 @@ object PostboxFixtures {
         FixtureMessage("slack:T001:slack:T001:C01", "m3", "Priya", "Reminder: the invoice layout needs a review"),
         FixtureMessage("telegram:telegram:telegram:881", "m4", "Alex", "Lunch on Friday?"),
         FixtureMessage("sms:sms:sms:+10000000002", "m5", "Bank", "Your invoice code is 4421"),
+    )
+
+    val threadMessages: Map<String, List<MessageItem>> = mapOf(
+        "whatsapp:biz:biz:4917@s.whatsapp.net" to listOf(
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "biz",
+                chatId = "biz:4917@s.whatsapp.net",
+                msgId = "business:3A9DD000",
+                senderId = "dana",
+                senderName = "Dana Customer",
+                fromMe = false,
+                ts = "2026-12-01T16:20:00Z",
+                body = "Hey! Quick check on the Q4 contract before we close out.",
+            ),
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "biz",
+                chatId = "biz:4917@s.whatsapp.net",
+                msgId = "business:3A9DD001",
+                senderId = "dana",
+                senderName = "Dana Customer",
+                fromMe = false,
+                ts = "2026-12-02T09:15:00Z",
+                body = "Can you send the invoice for November? Portal is https://postbox.app/invoices",
+            ),
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "biz",
+                chatId = "biz:4917@s.whatsapp.net",
+                msgId = "personal:3A9DD002",
+                senderId = "me",
+                senderName = "You",
+                fromMe = true,
+                ts = "2026-12-02T09:18:00Z",
+                body = "> Can you send the invoice for November?\n\nThe invoice is attached, thanks Dana!",
+                replyToId = "3A9DD001",
+                reactions = listOf(
+                    ReactionItem("👍", 1, fromMe = false),
+                    ReactionItem("❤️", 1, fromMe = true),
+                ),
+                readStatus = MessageReadStatus.Read,
+            ),
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "biz",
+                chatId = "biz:4917@s.whatsapp.net",
+                msgId = "business:3A9DD003",
+                senderId = "dana",
+                senderName = "Dana Customer",
+                fromMe = false,
+                ts = "2026-12-02T09:42:00Z",
+                body = "Got it, looks great! Can we finalize Friday morning?",
+                reactions = listOf(ReactionItem("🔥", 2, fromMe = true)),
+            ),
+        ),
+        "whatsapp:personal:personal:4915@s.whatsapp.net" to listOf(
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "personal",
+                chatId = "personal:4915@s.whatsapp.net",
+                msgId = "fam-1",
+                senderId = "mom",
+                senderName = "Mom",
+                fromMe = false,
+                ts = "2026-12-02T08:50:00Z",
+                body = "Dinner at 7 tonight?",
+            ),
+            MessageItem(
+                provider = ProviderKind.WhatsApp,
+                accountId = "personal",
+                chatId = "personal:4915@s.whatsapp.net",
+                msgId = "fam-2",
+                senderId = "leo",
+                senderName = "Leo",
+                fromMe = false,
+                ts = "2026-12-02T09:12:00Z",
+                body = "Count me in!",
+            ),
+        ),
+        "slack:T001:slack:T001:C01" to listOf(
+            MessageItem(
+                provider = ProviderKind.Slack,
+                accountId = "T001",
+                chatId = "slack:T001:C01",
+                msgId = "1733130600.000100",
+                senderId = "U01",
+                senderName = "Priya",
+                fromMe = false,
+                ts = "2026-12-02T09:10:00Z",
+                body = "New mockups are up at https://figma.com/file/postbox-m3 — take a look!",
+                reactions = listOf(
+                    ReactionItem("👀", 2, fromMe = false),
+                    ReactionItem("🚀", 1, fromMe = true),
+                ),
+            ),
+            MessageItem(
+                provider = ProviderKind.Slack,
+                accountId = "T001",
+                chatId = "slack:T001:C01",
+                msgId = "1733131200.000200",
+                senderId = "U02",
+                senderName = "Marcus",
+                fromMe = false,
+                ts = "2026-12-02T09:20:00Z",
+                body = "Love the floating pill composer and the inset reply banner.",
+                replyToId = "1733130600.000100",
+            ),
+            MessageItem(
+                provider = ProviderKind.Slack,
+                accountId = "T001",
+                chatId = "slack:T001:C01",
+                msgId = "1733131800.000300",
+                senderId = "U01",
+                senderName = "Priya",
+                fromMe = false,
+                ts = "2026-12-02T09:30:00Z",
+                body = "Updated the quote card spacing too, ready for Android.",
+                replyToId = "1733130600.000100",
+            ),
+            MessageItem(
+                provider = ProviderKind.Slack,
+                accountId = "T001",
+                chatId = "slack:T001:C01",
+                msgId = "1733132400.000400",
+                senderId = "me",
+                senderName = "You",
+                fromMe = true,
+                ts = "2026-12-02T09:40:00Z",
+                body = "Reminder: the invoice layout needs a quick review before 11.",
+                readStatus = MessageReadStatus.Sent,
+            ),
+        ),
+        "telegram:telegram:telegram:881" to listOf(
+            MessageItem(
+                provider = ProviderKind.Telegram,
+                accountId = "telegram",
+                chatId = "telegram:881",
+                msgId = "tg-1",
+                senderId = "alex",
+                senderName = "Alex",
+                fromMe = false,
+                ts = "2026-12-02T09:58:00Z",
+                body = "Lunch on Friday?",
+            ),
+        ),
+        "signal:signal:signal:+10000000001" to listOf(
+            MessageItem(
+                provider = ProviderKind.Signal,
+                accountId = "signal",
+                chatId = "signal:+10000000001",
+                msgId = "sig-1",
+                senderId = "sam",
+                senderName = "Sam",
+                fromMe = false,
+                ts = "2026-12-02T08:40:00Z",
+                body = "Sounds good",
+            ),
+        ),
     )
 
     private fun chat(

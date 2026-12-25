@@ -4,8 +4,12 @@ import dev.postbox.android.ffi.FfiAccount
 import dev.postbox.android.ffi.FfiAvatarState
 import dev.postbox.android.ffi.FfiChat
 import dev.postbox.android.ffi.FfiInboxTab
+import dev.postbox.android.ffi.FfiMessage
 import dev.postbox.android.ffi.FfiMessageHit
+import dev.postbox.android.ffi.FfiQuotedReply
+import dev.postbox.android.ffi.FfiReaction
 import dev.postbox.android.ffi.FfiRemoteArchive
+import dev.postbox.android.ffi.FfiSendResult
 import dev.postbox.android.ffi.FfiViewQuery
 import dev.postbox.android.ffi.HubProbeSummary
 import dev.postbox.android.ffi.PostboxEngine
@@ -133,6 +137,55 @@ data class SearchResults(val chats: List<ChatItem>, val messages: List<MessageHi
     }
 }
 
+enum class MessageReadStatus(val wire: String) {
+    None("none"),
+    Sending("sending"),
+    Sent("sent"),
+    Delivered("delivered"),
+    Read("read"),
+    Failed("failed");
+
+    companion object {
+        fun fromWire(raw: String): MessageReadStatus =
+            entries.firstOrNull { it.wire == raw.trim().lowercase() } ?: None
+    }
+}
+
+data class ReactionItem(val emoji: String, val count: Int, val fromMe: Boolean)
+
+data class QuotedReply(val msgId: String, val senderName: String?, val snippet: String)
+
+data class MessageItem(
+    val provider: ProviderKind,
+    val accountId: String,
+    val chatId: String,
+    val msgId: String,
+    val senderId: String,
+    val senderName: String,
+    val fromMe: Boolean,
+    val ts: String,
+    val body: String,
+    val replyToId: String? = null,
+    val replyBroadcast: Boolean = false,
+    val quoted: QuotedReply? = null,
+    val mediaKind: String? = null,
+    val filename: String? = null,
+    val reactions: List<ReactionItem> = emptyList(),
+    val readStatus: MessageReadStatus = MessageReadStatus.None,
+    val deleted: Boolean = false,
+    val clientId: String? = null,
+) {
+    val key: String get() = "${provider.wire}:$accountId:$chatId:$msgId"
+}
+
+data class SendResult(
+    val clientId: String,
+    val msgId: String,
+    val ts: String,
+    val status: String,
+    val message: MessageItem,
+)
+
 data class SyncBatch(
     val nextLastEventId: String?,
     val resetRequired: Boolean,
@@ -176,6 +229,25 @@ interface PostboxRepository {
     fun cachedAvatar(chat: ChatItem): Result<ByteArray?>
 
     fun fetchAvatar(chat: ChatItem): Result<AvatarState>
+
+    fun loadMessages(chat: ChatItem, limit: Int = 80, beforeId: String? = null): Result<List<MessageItem>>
+
+    fun sendTextMessage(
+        chat: ChatItem,
+        text: String,
+        replyToId: String? = null,
+        threadTs: String? = null,
+        replyBroadcast: Boolean = false,
+        clientId: String,
+    ): Result<SendResult>
+
+    fun reactToMessage(chat: ChatItem, msgId: String, emoji: String, remove: Boolean): Result<Unit>
+
+    fun deleteMessage(chat: ChatItem, msgId: String): Result<Unit>
+
+    fun markChatRead(chat: ChatItem, latestMsgId: String? = null): Result<Unit>
+
+    fun fetchSlackPermalink(chat: ChatItem, msgTs: String): Result<String>
 
     fun coreVersion(): String
 }
@@ -276,6 +348,52 @@ class NativePostboxRepository(private val dbPath: String) : PostboxRepository {
         }
     }
 
+    override fun loadMessages(chat: ChatItem, limit: Int, beforeId: String?): Result<List<MessageItem>> = call { engine ->
+        engine.loadMessages(
+            chat.provider.wire,
+            chat.accountId,
+            chat.chatId,
+            limit.coerceAtLeast(1).toUInt(),
+            beforeId,
+        ).mapNotNull { it.toMessageItem() }
+    }
+
+    override fun sendTextMessage(
+        chat: ChatItem,
+        text: String,
+        replyToId: String?,
+        threadTs: String?,
+        replyBroadcast: Boolean,
+        clientId: String,
+    ): Result<SendResult> = call { engine ->
+        engine.sendTextMessage(
+            chat.provider.wire,
+            chat.accountId,
+            chat.chatId,
+            text,
+            replyToId,
+            threadTs,
+            replyBroadcast,
+            clientId,
+        ).toSendResult()
+    }
+
+    override fun reactToMessage(chat: ChatItem, msgId: String, emoji: String, remove: Boolean): Result<Unit> = call {
+        it.reactToMessage(chat.provider.wire, chat.accountId, chat.chatId, msgId, emoji, remove)
+    }
+
+    override fun deleteMessage(chat: ChatItem, msgId: String): Result<Unit> = call {
+        it.deleteMessage(chat.provider.wire, chat.accountId, chat.chatId, msgId)
+    }
+
+    override fun markChatRead(chat: ChatItem, latestMsgId: String?): Result<Unit> = call {
+        it.markChatRead(chat.provider.wire, chat.accountId, chat.chatId, latestMsgId)
+    }
+
+    override fun fetchSlackPermalink(chat: ChatItem, msgTs: String): Result<String> = call {
+        it.fetchSlackPermalink(chat.accountId, chat.chatId, msgTs)
+    }
+
     override fun coreVersion(): String = call { it.coreVersion() }.getOrElse { "postbox-ffi unavailable" }
 
     private fun <T> call(block: (PostboxEngine) -> T): Result<T> {
@@ -342,4 +460,51 @@ private fun FfiAccount.toAccountSummary(): AccountSummary? {
 private fun FfiMessageHit.toMessageHit(): MessageHit? {
     val kind = ProviderKind.fromWire(provider) ?: return null
     return MessageHit(kind, accountId, chatId, chatTitle, msgId, senderName, snippet)
+}
+
+private fun FfiReaction.toReactionItem() = ReactionItem(
+    emoji = emoji,
+    count = count.toInt(),
+    fromMe = fromMe,
+)
+
+private fun FfiQuotedReply.toQuotedReply() = QuotedReply(
+    msgId = msgId,
+    senderName = senderName,
+    snippet = snippet,
+)
+
+private fun FfiMessage.toMessageItem(): MessageItem? {
+    val kind = ProviderKind.fromWire(provider) ?: return null
+    return MessageItem(
+        provider = kind,
+        accountId = accountId,
+        chatId = chatId,
+        msgId = msgId,
+        senderId = senderId,
+        senderName = senderName,
+        fromMe = fromMe,
+        ts = ts,
+        body = body,
+        replyToId = replyToId,
+        replyBroadcast = replyBroadcast,
+        quoted = quoted?.toQuotedReply(),
+        mediaKind = mediaKind,
+        filename = filename,
+        reactions = reactions.map { it.toReactionItem() },
+        readStatus = MessageReadStatus.fromWire(readStatus),
+        deleted = deleted,
+    )
+}
+
+private fun FfiSendResult.toSendResult(): SendResult {
+    val item = message.toMessageItem()
+        ?: throw PostboxException(PostboxErrorKind.Internal, "unknown provider in send result")
+    return SendResult(
+        clientId = clientId,
+        msgId = msgId,
+        ts = ts,
+        status = status,
+        message = item.copy(clientId = clientId),
+    )
 }

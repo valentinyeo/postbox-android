@@ -151,6 +151,7 @@ class InboxActions(
     val onCloseSearch: () -> Unit = {},
     val onSearchQueryChange: (String) -> Unit = {},
     val onSearchResult: (AccountFilter.Single) -> Unit = {},
+    val onOpenChat: (ChatItem) -> Unit = {},
 )
 
 @Composable
