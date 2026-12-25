@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.gradle.api.tasks.Sync
 
 plugins {
@@ -7,6 +8,10 @@ plugins {
 
 val releaseVersionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 1
 val releaseVersionName = providers.gradleProperty("versionName").orNull ?: "0.1.0-m1"
+val signingProperties = rootProject.file("keystore.properties")
+val signing = Properties().apply {
+    if (signingProperties.isFile) signingProperties.inputStream().use(::load)
+}
 
 android {
     namespace = "dev.postbox.android"
@@ -18,6 +23,22 @@ android {
         targetSdk = 36
         versionCode = releaseVersionCode
         versionName = releaseVersionName
+        buildConfigField(
+            "String",
+            "UPDATE_MANIFEST_URL",
+            "\"https://github.com/valentinyeo/postbox-android/releases/download/android-latest/postbox-android-update.json\"",
+        )
+    }
+
+    if (signingProperties.isFile) {
+        signingConfigs {
+            create("release") {
+                storeFile = rootProject.file(signing.getProperty("storeFile"))
+                storePassword = signing.getProperty("storePassword")
+                keyAlias = signing.getProperty("keyAlias")
+                keyPassword = signing.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -32,11 +53,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            if (signingProperties.isFile) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -101,6 +126,7 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.icons)
+    implementation(libs.androidx.work.runtime)
     implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
 
     debugImplementation(libs.androidx.compose.ui.tooling)

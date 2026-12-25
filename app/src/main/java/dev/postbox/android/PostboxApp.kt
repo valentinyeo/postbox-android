@@ -12,7 +12,11 @@ import dev.postbox.android.ui.UnifiedInboxShell
 import dev.postbox.android.ui.theme.PostboxTheme
 
 @Composable
-fun PostboxApp(viewModel: PostboxViewModel) {
+fun PostboxApp(
+    viewModel: PostboxViewModel,
+    settings: SettingsUiState = SettingsUiState(),
+    settingsActions: SettingsActions = SettingsActions(),
+) {
     val state by viewModel.state.collectAsState()
     val avatars by viewModel.avatars.collectAsState()
     val voicePlayback by viewModel.voicePlayback.collectAsState()
@@ -48,6 +52,8 @@ fun PostboxApp(viewModel: PostboxViewModel) {
                 actions = inboxActions,
                 avatars = avatars,
                 zone = viewModel.currentZone(),
+                settings = settings,
+                settingsActions = settingsActions,
             )
         }
     }

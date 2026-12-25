@@ -36,12 +36,14 @@ import dev.postbox.android.data.ThemeMode
 import dev.postbox.android.data.ThemePreferences
 import dev.postbox.android.data.ThreadHelpers
 import dev.postbox.android.data.ViewQuery
+import dev.postbox.android.data.findChat
 import dev.postbox.android.data.VoiceAudioEngine
 import dev.postbox.android.data.VoicePlaybackState
 import dev.postbox.android.data.VoicePlayerController
 import dev.postbox.android.data.VoiceRecorder
 import dev.postbox.android.data.VoiceRecordingState
 import dev.postbox.android.data.VoiceTranscript
+import dev.postbox.android.notifications.ChatKey
 import dev.postbox.android.ui.LightboxState
 import java.io.File
 import java.time.ZoneId
@@ -155,6 +157,7 @@ class PostboxViewModel(
     val voiceRecording: StateFlow<VoiceRecordingState> = voiceRecorder.state
 
     private val hubReady = CompletableDeferred<Unit>()
+    private val hubLoaded = CompletableDeferred<Unit>()
     private val liveSync = SseSyncCoordinator(
         repository = repository,
         onChanged = {
@@ -171,7 +174,11 @@ class PostboxViewModel(
 
     init {
         viewModelScope.launch {
-            val saved = withContext(io) { credentials.load() } ?: return@launch
+            val saved = withContext(io) { credentials.load() }
+            if (saved == null) {
+                hubLoaded.complete(Unit)
+                return@launch
+            }
             mutableState.update {
                 it.copy(
                     connected = true,
@@ -180,6 +187,7 @@ class PostboxViewModel(
                 )
             }
             reloadCache()
+            hubLoaded.complete(Unit)
             sync(saved)
         }
     }
@@ -357,6 +365,17 @@ class PostboxViewModel(
             }
             loaded.onFailure { showThreadNotice(it.userMessage()) }
             reloadCache()
+        }
+    }
+
+    fun onOpenDeepLink(key: ChatKey) {
+        viewModelScope.launch {
+            hubLoaded.await()
+            val chat = withContext(io) {
+                repository.findChat(key.provider, key.accountId, key.chatId, clock())
+            } ?: return@launch
+            if (mutableState.value.thread?.chat?.key == chat.key) return@launch
+            onOpenChat(chat)
         }
     }
 

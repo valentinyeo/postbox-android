@@ -122,7 +122,12 @@ for png in \
   chat-thread-whatsapp.png \
   chat-thread-slack.png \
   slack-thread-sheet.png \
-  message-actions-sheet.png
+  message-actions-sheet.png \
+  chat-media-grid.png \
+  media-lightbox.png \
+  chat-voice-note.png \
+  chat-telegram-media-error.png \
+  settings-update-and-sync.png
 do
   require_nonempty "reports/postbox-m1/${png}" -path "*/reports/postbox-m1/${png}"
 done

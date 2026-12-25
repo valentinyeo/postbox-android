@@ -66,6 +66,16 @@
       "id": "zero-comments",
       "decision": "Zero code comments in .kt, .kts and .rs files, enforced in CI by tools/check-no-comments.mjs.",
       "source": "PORU-86"
+    },
+    {
+      "id": "notifications",
+      "decision": "One MessagingStyle notification per chat on the postbox_messages channel, with Reply (RemoteInput) and Mark as read. Archived, archived-forever and hibernated chats or workspaces and fromMe messages never notify. Background sync is a 15-minute WorkManager job on a connected network, on by default; the foreground live connection is opt-in in Settings.",
+      "source": "PORU-90"
+    },
+    {
+      "id": "release-channel",
+      "decision": "release.yml signs assembleRelease with the ANDROID_KEYSTORE_* secrets and publishes postbox-android.apk plus postbox-android-update.json to the android-latest release. Without the secrets a push builds an unsigned artifact only and never touches android-latest. The in-app updater verifies the manifest sha256 before it opens the installer.",
+      "source": "PORU-90"
     }
   ]
 }
