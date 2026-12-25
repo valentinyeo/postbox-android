@@ -371,27 +371,27 @@ class MediaAndVoiceScreenTest {
         compose.waitForIdle()
 
         compose.onNodeWithTag(VoiceTags.card("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1x")
 
-        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1")).performClick()
         compose.waitForIdle()
         assertTrue(fakeAudio.playing)
         assertEquals(oggFile.absolutePath, fakeAudio.loadedPath)
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1.5x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1.5x")
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("2x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("2x")
 
-        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1")).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(VoiceTags.transcriptBox("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText(cachedTranscript.summary!!, useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText(cachedTranscript.text, useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag(VoiceTags.copyTranscript("tg-voice-1"), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag(VoiceTags.copyTranscript("tg-voice-1")).assertIsDisplayed()
 
         model.voiceRecorder.injectRecordingStateForTest(
             VoiceRecordingState.Recording(
@@ -409,18 +409,18 @@ class MediaAndVoiceScreenTest {
         compose.onNodeWithTag(ComposerTags.RECORDING_WAVEFORM).assertIsDisplayed()
         capture("chat-voice-note")
 
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1"), useUnmergedTree = true).assertTextEquals("1x")
+        compose.onNodeWithTag(VoiceTags.speedButton("tg-voice-1")).assertTextEquals("1x")
         assertTrue(PlaybackSpeed.X1_5 in fakeAudio.appliedSpeeds)
         assertTrue(PlaybackSpeed.X2 in fakeAudio.appliedSpeeds)
 
-        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.transcriptToggle("tg-voice-1")).performClick()
         compose.waitForIdle()
         compose.onAllNodesWithTag(VoiceTags.transcriptBox("tg-voice-1"), useUnmergedTree = true).assertCountEquals(0)
 
         fakeAudio.posMs = 5_500L
-        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1"), useUnmergedTree = true).performClick()
+        compose.onNodeWithTag(VoiceTags.playButton("tg-voice-1")).performClick()
         compose.waitForIdle()
         assertFalse(fakeAudio.playing)
         assertEquals(5_500L, repo.getVoicePositionMs(tgChat, "tg-voice-1").getOrThrow())
