@@ -17,6 +17,8 @@ import kotlin.math.pow
 const val LINK_ON_DARK = 0x93C5FD
 const val LINK_ON_LIGHT = 0x2563EB
 const val HUB_ONLINE = 0x22C55E
+const val ARCHIVE_SWIPE = 0x15803D
+const val ARCHIVE_SWIPE_FOREGROUND = 0xFFFFFF
 const val ARCHIVED_ROW_FOREGROUND_WEIGHT = 180
 const val WCAG_AA = 4.5
 

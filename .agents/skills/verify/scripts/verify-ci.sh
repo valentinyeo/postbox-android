@@ -111,7 +111,14 @@ for png in \
   unified-inbox-zincdark.png \
   unified-inbox-amoled.png \
   unified-inbox-light.png \
-  accounts-sheet.png
+  accounts-sheet.png \
+  inbox-unread-only.png \
+  inbox-swipe-archive.png \
+  inbox-undo-snackbar.png \
+  chat-actions-sheet.png \
+  workspace-hibernate-sheet.png \
+  hibernated-wake-now.png \
+  search-fts-results.png
 do
   require_nonempty "reports/postbox-m1/${png}" -path "*/reports/postbox-m1/${png}"
 done
