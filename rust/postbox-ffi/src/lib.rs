@@ -1603,11 +1603,9 @@ mod tests {
         let requests: Requests = Arc::default();
         let log = Arc::clone(&requests);
         std::thread::spawn(move || {
-            let mut index = 0usize;
-            for mut stream in listener.incoming().flatten() {
+            for (index, mut stream) in listener.incoming().flatten().enumerate() {
                 let req = read_head(&mut stream);
                 let response = handler(&req, index);
-                index += 1;
                 log.lock().unwrap().push(req);
                 let _ = stream.write_all(response.as_bytes());
             }
