@@ -535,8 +535,7 @@ pub fn encode_transcribe_multipart(
 ) -> Result<(String, Vec<u8>), PostboxFfiError> {
     validate_transcribe_payload(ogg_bytes, TRANSCRIBE_FILENAME)?;
     let lang = normalize_transcribe_language(language)?;
-    if !(16..=80).contains(&boundary.len())
-        || !boundary.bytes().all(|b| b.is_ascii_alphanumeric())
+    if !(16..=80).contains(&boundary.len()) || !boundary.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         return Err(internal("invalid multipart boundary"));
     }

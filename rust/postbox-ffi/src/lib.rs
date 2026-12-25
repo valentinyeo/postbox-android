@@ -813,7 +813,8 @@ impl PostboxEngine {
             }
             HttpMediaOutcome::Pending => Ok(FfiMediaResult::Pending),
             HttpMediaOutcome::Gone => {
-                self.lock_store()?.mark_media_gone(&key, &eff_id, unix_now())?;
+                self.lock_store()?
+                    .mark_media_gone(&key, &eff_id, unix_now())?;
                 Ok(FfiMediaResult::Gone)
             }
             HttpMediaOutcome::Unavailable { status, message } => {
@@ -941,14 +942,8 @@ impl PostboxEngine {
                     };
                     let _ = self.lock_store()?.upsert_media_cache(&entry);
                 }
-                let message = self.finish_outbox_send(
-                    &key,
-                    &client_id,
-                    None,
-                    &confirmed,
-                    &final_ts,
-                    &preview,
-                )?;
+                let message = self
+                    .finish_outbox_send(&key, &client_id, None, &confirmed, &final_ts, &preview)?;
                 let result = FfiSendResult {
                     client_id: client_id.clone(),
                     msg_id: final_id,
@@ -2756,7 +2751,9 @@ mod tests {
         });
 
         let engine = engine();
-        engine.connect_and_sync_chats(url, TOKEN.to_owned()).unwrap();
+        engine
+            .connect_and_sync_chats(url, TOKEN.to_owned())
+            .unwrap();
         engine.apply_hub_chats(&fixture()).unwrap();
 
         let fetch = |p: &str, a: &str, c: &str, m: &str, idx: Option<u32>| {
@@ -2790,7 +2787,10 @@ mod tests {
         assert_eq!(requested(&requests, "tg-gone").len(), 1);
 
         let err502 = fetch("telegram", "telegram", TELEGRAM, "tg-502", None);
-        assert!(matches!(err502, FfiMediaResult::Unavailable { status: 502, .. }));
+        assert!(matches!(
+            err502,
+            FfiMediaResult::Unavailable { status: 502, .. }
+        ));
         let retry502 = fetch("telegram", "telegram", TELEGRAM, "tg-502", None);
         assert!(matches!(retry502, FfiMediaResult::Ready { .. }));
 
@@ -2804,10 +2804,17 @@ mod tests {
             r#"{"client_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
             r#""msg_id":"voice-srv-1","ts":"2026-12-02T10:15:00Z","status":"sent"}"#,
         );
-        let transcribe_resp = http("200 OK", "application/json", r#"{"text":"  Hallo Postbox  "}"#);
+        let transcribe_resp = http(
+            "200 OK",
+            "application/json",
+            r#"{"text":"  Hallo Postbox  "}"#,
+        );
         let routes = vec![
             empty_chats(),
-            ("POST /v1/wazig/send", http("200 OK", "application/json", send_ok)),
+            (
+                "POST /v1/wazig/send",
+                http("200 OK", "application/json", send_ok),
+            ),
             ("POST /v1/wazig/transcribe", transcribe_resp),
         ];
         let (engine, requests) = connected(routes);
