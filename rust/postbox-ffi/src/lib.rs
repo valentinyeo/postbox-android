@@ -599,14 +599,8 @@ impl PostboxEngine {
                 confirmed.msg_id = final_id.clone();
                 confirmed.ts = final_ts.clone();
                 confirmed.read_status = ReadStatus::Sent;
-                let message = self.finish_outbox_send(
-                    &key,
-                    &client_id,
-                    claimed,
-                    &confirmed,
-                    &final_ts,
-                    &text,
-                )?;
+                let message = self
+                    .finish_outbox_send(&key, &client_id, claimed, &confirmed, &final_ts, &text)?;
                 let result = FfiSendResult {
                     client_id: client_id.clone(),
                     msg_id: final_id,
@@ -934,7 +928,11 @@ impl PostboxEngine {
         for hub_chat in hub_chats {
             let team_url = hub_chat.team_url.trim();
             if hub_chat.provider == Provider::Slack && !team_url.is_empty() {
-                store.set_account_workspace_url(Provider::Slack, &hub_chat.view_account, team_url)?;
+                store.set_account_workspace_url(
+                    Provider::Slack,
+                    &hub_chat.view_account,
+                    team_url,
+                )?;
             }
         }
         Ok(SyncCounts {
@@ -2154,7 +2152,9 @@ mod tests {
         third.reply_to_id = Some("personal:3A9DD002".to_owned());
 
         let mut store = engine.lock_store().unwrap();
-        store.upsert_messages_batch(&[first, second, third]).unwrap();
+        store
+            .upsert_messages_batch(&[first, second, third])
+            .unwrap();
         drop(store);
 
         let loaded = engine.load_messages("whatsapp".into(), "biz".into(), BIZ.into(), 50, None);
@@ -2354,7 +2354,10 @@ mod tests {
         let root_ts = "1700000000.123456".into();
         let root_link = engine.fetch_slack_permalink("T001".into(), "C1".into(), root_ts);
         let root_link = root_link.unwrap();
-        assert_eq!(root_link, "https://acme.slack.com/archives/C1/p1700000000123456");
+        assert_eq!(
+            root_link,
+            "https://acme.slack.com/archives/C1/p1700000000123456"
+        );
         let reply_ts = "1700000005.654321".into();
         let reply_link = engine.fetch_slack_permalink("T001".into(), SLACK.into(), reply_ts);
         let reply_link = reply_link.unwrap();
