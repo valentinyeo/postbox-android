@@ -1,5 +1,5 @@
-use crate::{FfiMessage, FfiQuotedReply, FfiReaction};
-use postbox_core::{Message, Provider, Reaction};
+use crate::{FfiExtraMedia, FfiMessage, FfiQuotedReply, FfiReaction};
+use postbox_core::{ExtraMediaItem, Message, Provider, Reaction};
 use std::collections::HashMap;
 
 const REPLY_QUOTE_MAX_CHARS: usize = 160;
@@ -86,7 +86,10 @@ fn parent_snippet(msg: &Message) -> String {
     collapsed
 }
 
-pub fn to_ffi_messages(messages: &[Message]) -> Vec<FfiMessage> {
+pub fn to_ffi_messages(
+    messages: &[Message],
+    extra_media: &HashMap<String, Vec<ExtraMediaItem>>,
+) -> Vec<FfiMessage> {
     let mut by_exact: HashMap<&str, &Message> = HashMap::with_capacity(messages.len());
     let mut by_stripped: HashMap<&str, &Message> = HashMap::with_capacity(messages.len());
     for msg in messages {
@@ -96,13 +99,15 @@ pub fn to_ffi_messages(messages: &[Message]) -> Vec<FfiMessage> {
     }
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
-        out.push(to_ffi_message(msg, &by_exact, &by_stripped));
+        let extras = extra_media.get(&msg.msg_id).map_or(&[][..], Vec::as_slice);
+        out.push(to_ffi_message(msg, extras, &by_exact, &by_stripped));
     }
     out
 }
 
 pub fn to_ffi_message(
     msg: &Message,
+    extras: &[ExtraMediaItem],
     by_exact: &HashMap<&str, &Message>,
     by_stripped: &HashMap<&str, &Message>,
 ) -> FfiMessage {
@@ -123,6 +128,17 @@ pub fn to_ffi_message(
             from_me: reaction.from_me,
         });
     }
+    let mut extra_items = Vec::with_capacity(extras.len());
+    for item in extras {
+        let idx = u32::try_from(item.file_index).unwrap_or(u32::MAX);
+        extra_items.push(FfiExtraMedia {
+            file_index: idx,
+            media_kind: item.media_kind.as_str().to_owned(),
+            mime_type: item.mime_type.clone(),
+            filename: item.filename.clone(),
+            file_size: item.file_size,
+        });
+    }
     FfiMessage {
         provider: msg.chat.provider.as_str().to_owned(),
         account_id: msg.chat.account.clone(),
@@ -137,7 +153,10 @@ pub fn to_ffi_message(
         reply_broadcast: msg.reply_broadcast,
         quoted,
         media_kind: msg.media_kind.map(|k| k.as_str().to_owned()),
+        mime_type: msg.mime_type.clone(),
         filename: msg.filename.clone(),
+        file_size: msg.file_size,
+        extra_media: extra_items,
         reactions,
         read_status: msg.read_status.as_str().to_owned(),
         deleted: msg.deleted,

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="media_cache" path="media_cache/" />
+    <cache-path name="shared_media" path="shared_media/" />
+    <cache-path name="camera_captures" path="camera_captures/" />
+    <cache-path name="staged_attachments" path="staged_attachments/" />
+    <files-path name="app_files" path="." />
+</paths>

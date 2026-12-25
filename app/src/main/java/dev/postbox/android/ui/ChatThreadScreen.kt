@@ -1,8 +1,14 @@
 package dev.postbox.android.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -75,17 +81,27 @@ import dev.postbox.android.Notice
 import dev.postbox.android.ThreadUiState
 import dev.postbox.android.data.ChatItem
 import dev.postbox.android.data.HibernatePreset
+import dev.postbox.android.data.MediaActions
+import dev.postbox.android.data.MediaFetchResult
+import dev.postbox.android.data.MediaItemDescriptor
 import dev.postbox.android.data.MessageItem
 import dev.postbox.android.data.MessageReadStatus
 import dev.postbox.android.data.ProviderKind
 import dev.postbox.android.data.QuotedReply
 import dev.postbox.android.data.ReactionItem
+import dev.postbox.android.data.RecordingMode
 import dev.postbox.android.data.SlackThreadSummary
+import dev.postbox.android.data.StagedAttachment
 import dev.postbox.android.data.ThreadHelpers
+import dev.postbox.android.data.VoicePlaybackState
+import dev.postbox.android.data.VoiceRecordingState
+import dev.postbox.android.data.VoiceTranscript
 import dev.postbox.android.ui.theme.LocalPostboxPalette
 import dev.postbox.android.ui.theme.rgb
+import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.UUID
 
 object ThreadTags {
     const val SCREEN = "chat-thread-screen"
@@ -130,6 +146,20 @@ class ThreadActions(
     val onSlackThreadDraftChange: (String) -> Unit = {},
     val onToggleSlackBroadcast: () -> Unit = {},
     val onSendSlackThreadReply: () -> Unit = {},
+    val onStageAttachment: (StagedAttachment) -> Unit = {},
+    val onRemoveStagedAttachment: (String) -> Unit = {},
+    val onOpenLightbox: (List<MediaItemDescriptor>, Int, String) -> Unit = { _, _, _ -> },
+    val onCloseLightbox: () -> Unit = {},
+    val onRetryMedia: (MediaItemDescriptor) -> Unit = {},
+    val onPlayPauseVoice: (MessageItem) -> Unit = {},
+    val onSeekVoice: (MessageItem, Float) -> Unit = { _, _ -> },
+    val onCycleVoiceSpeed: () -> Unit = {},
+    val onTranscribeVoice: (MessageItem) -> Unit = {},
+    val onToggleTranscript: (MessageItem) -> Unit = {},
+    val onStartVoiceRecording: (RecordingMode) -> Unit = {},
+    val onToggleRecordingLock: () -> Unit = {},
+    val onCancelRecording: () -> Unit = {},
+    val onFinishRecording: (File) -> Unit = {},
     val onShowNotice: (String) -> Unit = {},
     val onNoticeShown: (Notice) -> Unit = {},
 )
@@ -148,12 +178,16 @@ fun ChatThreadScreen(
     actions: ThreadActions,
     modifier: Modifier = Modifier,
     avatar: ByteArray? = null,
+    voicePlayback: VoicePlaybackState = VoicePlaybackState(),
+    voiceRecording: VoiceRecordingState = VoiceRecordingState.Idle,
     zone: ZoneId = ZoneId.systemDefault(),
 ) {
     val palette = LocalPostboxPalette.current
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     var hibernateOpen by rememberSaveable { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingMicMode by remember { mutableStateOf<RecordingMode?>(null) }
 
     val copyToClipboard: (String, String) -> Unit = remember(context) {
         { text, label ->
@@ -163,11 +197,73 @@ fun ChatThreadScreen(
         }
     }
 
-    BackHandler {
-        if (state.activeSlackThreadRootId != null) {
-            actions.onCloseSlackThread()
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            MediaActions.stageUriToCache(context, uri)
+                .onSuccess(actions.onStageAttachment)
+                .onFailure { actions.onShowNotice(it.message ?: "Could not attach media") }
+        }
+    }
+
+    val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            MediaActions.stageUriToCache(context, uri)
+                .onSuccess(actions.onStageAttachment)
+                .onFailure { actions.onShowNotice(it.message ?: "Could not attach file") }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captured ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (captured && file != null && file.isFile && file.length() > 0L) {
+            actions.onStageAttachment(
+                StagedAttachment(
+                    id = UUID.randomUUID().toString(),
+                    filePath = file.absolutePath,
+                    filename = file.name,
+                    mimeType = "image/jpeg",
+                    mediaKind = "image",
+                    fileSize = file.length(),
+                ),
+            )
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val mode = pendingMicMode
+        pendingMicMode = null
+        if (granted && mode != null) {
+            actions.onStartVoiceRecording(mode)
+        } else if (!granted) {
+            actions.onShowNotice("Microphone permission is required for voice")
+        }
+    }
+
+    val startRecordingWithPermission: (RecordingMode) -> Unit = { mode ->
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            actions.onStartVoiceRecording(mode)
         } else {
-            actions.onBack()
+            pendingMicMode = mode
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val launchCamera: () -> Unit = {
+        runCatching {
+            val (file, uri) = MediaActions.createCameraCaptureFile(context)
+            pendingCameraFile = file
+            cameraLauncher.launch(uri)
+        }.onFailure { actions.onShowNotice(it.message ?: "Camera unavailable") }
+    }
+
+    BackHandler {
+        when {
+            state.lightbox != null -> actions.onCloseLightbox()
+            state.activeSlackThreadRootId != null -> actions.onCloseSlackThread()
+            else -> actions.onBack()
         }
     }
 
@@ -207,10 +303,21 @@ fun ChatThreadScreen(
                     placeholder = "Message ${displayTitle(state.chat)}",
                     onTextChange = actions.onDraftChange,
                     onSend = actions.onSend,
-                    onVoiceClick = { actions.onShowNotice("Voice & dictation coming in M4") },
-                    onAttachmentStub = { label -> actions.onShowNotice("$label coming in M4") },
+                    onVoiceClick = { startRecordingWithPermission(RecordingMode.Dictation) },
                     replyTo = state.replyTo,
                     onCancelReply = actions.onCancelReply,
+                    stagedAttachments = state.stagedAttachments,
+                    onRemoveStagedAttachment = actions.onRemoveStagedAttachment,
+                    onPickPhotoVideo = {
+                        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                    },
+                    onPickCamera = launchCamera,
+                    onPickDocument = { documentPicker.launch(arrayOf("*/*")) },
+                    onStartVoiceNoteRecording = { startRecordingWithPermission(RecordingMode.VoiceNote) },
+                    recordingState = voiceRecording,
+                    onCancelRecording = actions.onCancelRecording,
+                    onToggleRecordingLock = actions.onToggleRecordingLock,
+                    onFinishRecording = { actions.onFinishRecording(context.cacheDir) },
                 )
             },
         ) { padding ->
@@ -228,6 +335,18 @@ fun ChatThreadScreen(
                         is TimelineEntry.DayHeader -> DateSeparatorPill(entry.label)
                         is TimelineEntry.MessageRow -> {
                             val msg = entry.message
+                            val onOpenDoc: (MediaItemDescriptor, MediaFetchResult?) -> Unit = { item, fetch ->
+                                when (fetch) {
+                                    is MediaFetchResult.Ready -> {
+                                        MediaActions.shareMediaFile(context, fetch.path, fetch.mime)
+                                            .onFailure { actions.onShowNotice(it.message ?: "Could not open file") }
+                                    }
+                                    is MediaFetchResult.Unavailable, is MediaFetchResult.Pending, null -> {
+                                        actions.onRetryMedia(item)
+                                    }
+                                    is MediaFetchResult.Gone -> Unit
+                                }
+                            }
                             if (isSlack) {
                                 SlackMessageRow(
                                     message = msg,
@@ -238,6 +357,20 @@ fun ChatThreadScreen(
                                     onToggleReaction = { emoji -> actions.onToggleReaction(msg, emoji) },
                                     onOpenThread = { actions.onOpenSlackThread(msg.msgId) },
                                     onRetryFailed = { actions.onResendMessage(msg) },
+                                    mediaStates = state.mediaStates,
+                                    voicePlayback = voicePlayback,
+                                    transcript = state.transcripts[msg.key],
+                                    transcriptExpanded = msg.key in state.expandedTranscripts,
+                                    transcribing = msg.key in state.transcribingMsgKeys,
+                                    onOpenLightbox = actions.onOpenLightbox,
+                                    onRetryMedia = actions.onRetryMedia,
+                                    onOpenDocument = onOpenDoc,
+                                    onPlayVoice = { actions.onPlayPauseVoice(msg) },
+                                    onSeekVoice = { frac -> actions.onSeekVoice(msg, frac) },
+                                    onCycleVoiceSpeed = actions.onCycleVoiceSpeed,
+                                    onTranscribeVoice = { actions.onTranscribeVoice(msg) },
+                                    onToggleTranscript = { actions.onToggleTranscript(msg) },
+                                    onCopyTranscript = { txt -> copyToClipboard(txt, "Copied transcript") },
                                 )
                             } else {
                                 BubbleMessageRow(
@@ -247,12 +380,44 @@ fun ChatThreadScreen(
                                     onLongPress = { actions.onOpenMessageActions(msg) },
                                     onToggleReaction = { emoji -> actions.onToggleReaction(msg, emoji) },
                                     onRetryFailed = { actions.onResendMessage(msg) },
+                                    mediaStates = state.mediaStates,
+                                    voicePlayback = voicePlayback,
+                                    transcript = state.transcripts[msg.key],
+                                    transcriptExpanded = msg.key in state.expandedTranscripts,
+                                    transcribing = msg.key in state.transcribingMsgKeys,
+                                    onOpenLightbox = actions.onOpenLightbox,
+                                    onRetryMedia = actions.onRetryMedia,
+                                    onOpenDocument = onOpenDoc,
+                                    onPlayVoice = { actions.onPlayPauseVoice(msg) },
+                                    onSeekVoice = { frac -> actions.onSeekVoice(msg, frac) },
+                                    onCycleVoiceSpeed = actions.onCycleVoiceSpeed,
+                                    onTranscribeVoice = { actions.onTranscribeVoice(msg) },
+                                    onToggleTranscript = { actions.onToggleTranscript(msg) },
+                                    onCopyTranscript = { txt -> copyToClipboard(txt, "Copied transcript") },
                                 )
                             }
                         }
                     }
                 }
             }
+        }
+
+        state.lightbox?.let { lightboxState ->
+            MediaLightbox(
+                state = lightboxState,
+                mediaStates = state.mediaStates,
+                onClose = actions.onCloseLightbox,
+                onRetryItem = actions.onRetryMedia,
+                onDownloadItem = { item, path, mime ->
+                    MediaActions.saveMediaToGallery(context, path, item.filename ?: "media", mime)
+                        .onSuccess { savedName -> actions.onShowNotice("Saved $savedName") }
+                        .onFailure { actions.onShowNotice(it.message ?: "Could not save media") }
+                },
+                onShareItem = { _, path, mime ->
+                    MediaActions.shareMediaFile(context, path, mime)
+                        .onFailure { actions.onShowNotice(it.message ?: "Could not share media") }
+                },
+            )
         }
 
         state.activeSlackThreadRootId?.let { rootId ->
@@ -274,8 +439,8 @@ fun ChatThreadScreen(
                     onLongPressMessage = actions.onOpenMessageActions,
                     onToggleReaction = actions.onToggleReaction,
                     onRetryFailed = actions.onResendMessage,
-                    onVoiceClick = { actions.onShowNotice("Voice & dictation coming in M4") },
-                    onAttachmentStub = { label -> actions.onShowNotice("$label coming in M4") },
+                    onVoiceClick = { startRecordingWithPermission(RecordingMode.Dictation) },
+                    onAttachmentStub = { label -> actions.onShowNotice("Use main composer for $label") },
                 )
             }
         }
@@ -434,12 +599,29 @@ private fun BubbleMessageRow(
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onRetryFailed: () -> Unit,
+    mediaStates: Map<String, MediaFetchResult> = emptyMap(),
+    voicePlayback: VoicePlaybackState = VoicePlaybackState(),
+    transcript: VoiceTranscript? = null,
+    transcriptExpanded: Boolean = false,
+    transcribing: Boolean = false,
+    onOpenLightbox: (List<MediaItemDescriptor>, Int, String) -> Unit = { _, _, _ -> },
+    onRetryMedia: (MediaItemDescriptor) -> Unit = {},
+    onOpenDocument: (MediaItemDescriptor, MediaFetchResult?) -> Unit = { _, _ -> },
+    onPlayVoice: () -> Unit = {},
+    onSeekVoice: (Float) -> Unit = {},
+    onCycleVoiceSpeed: () -> Unit = {},
+    onTranscribeVoice: () -> Unit = {},
+    onToggleTranscript: () -> Unit = {},
+    onCopyTranscript: (String) -> Unit = {},
 ) {
     val palette = LocalPostboxPalette.current
     val bubbleBgInt = if (message.fromMe) palette.bubbleOutgoing else palette.bubbleIncoming
     val textColor = rgb(if (message.fromMe) palette.bubbleOutgoingForeground else palette.foreground)
     val metaColor = rgb(if (message.fromMe) palette.bubbleOutgoingMuted else palette.mutedForeground)
     val linkColor = rgb(palette.linkColor(bubbleBgInt))
+    val hasMedia = !message.deleted && message.allMediaItems().isNotEmpty()
+    val showBodyText = !message.deleted && message.body.isNotBlank() &&
+        (!hasMedia || !isMediaPlaceholder(message.mediaKind, message.body))
     val shape = if (message.fromMe) {
         RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
     } else {
@@ -487,6 +669,29 @@ private fun BubbleMessageRow(
                     )
                     Spacer(Modifier.height(6.dp))
                 }
+                if (hasMedia) {
+                    MessageMediaContent(
+                        message = message,
+                        mediaStates = mediaStates,
+                        playback = voicePlayback,
+                        transcript = transcript,
+                        transcriptExpanded = transcriptExpanded,
+                        transcribing = transcribing,
+                        outgoing = message.fromMe,
+                        onOpenLightbox = onOpenLightbox,
+                        onRetryMedia = onRetryMedia,
+                        onOpenDocument = onOpenDocument,
+                        onPlayVoice = onPlayVoice,
+                        onSeekVoice = onSeekVoice,
+                        onCycleVoiceSpeed = onCycleVoiceSpeed,
+                        onTranscribeVoice = onTranscribeVoice,
+                        onToggleTranscript = onToggleTranscript,
+                        onCopyTranscript = onCopyTranscript,
+                    )
+                    if (showBodyText) {
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
                 if (message.deleted) {
                     Text(
                         "Message deleted",
@@ -494,7 +699,7 @@ private fun BubbleMessageRow(
                         fontStyle = FontStyle.Italic,
                         color = metaColor,
                     )
-                } else {
+                } else if (showBodyText || !hasMedia) {
                     Text(
                         buildLinkedAnnotatedString(message.body, linkColor),
                         style = MaterialTheme.typography.bodyMedium,
@@ -601,10 +806,27 @@ internal fun SlackMessageRow(
     onOpenThread: (() -> Unit)?,
     onRetryFailed: () -> Unit,
     modifier: Modifier = Modifier,
+    mediaStates: Map<String, MediaFetchResult> = emptyMap(),
+    voicePlayback: VoicePlaybackState = VoicePlaybackState(),
+    transcript: VoiceTranscript? = null,
+    transcriptExpanded: Boolean = false,
+    transcribing: Boolean = false,
+    onOpenLightbox: (List<MediaItemDescriptor>, Int, String) -> Unit = { _, _, _ -> },
+    onRetryMedia: (MediaItemDescriptor) -> Unit = {},
+    onOpenDocument: (MediaItemDescriptor, MediaFetchResult?) -> Unit = { _, _ -> },
+    onPlayVoice: () -> Unit = {},
+    onSeekVoice: (Float) -> Unit = {},
+    onCycleVoiceSpeed: () -> Unit = {},
+    onTranscribeVoice: () -> Unit = {},
+    onToggleTranscript: () -> Unit = {},
+    onCopyTranscript: (String) -> Unit = {},
 ) {
     val palette = LocalPostboxPalette.current
     val linkColor = rgb(palette.linkColor(palette.background))
     val senderLabel = if (message.fromMe) "You" else message.senderName.ifBlank { "Member" }
+    val hasMedia = !message.deleted && message.allMediaItems().isNotEmpty()
+    val showBodyText = !message.deleted && message.body.isNotBlank() &&
+        (!hasMedia || !isMediaPlaceholder(message.mediaKind, message.body))
 
     Row(
         modifier = modifier
@@ -668,11 +890,34 @@ internal fun SlackMessageRow(
                     color = rgb(palette.mutedForeground),
                 )
             } else {
-                Text(
-                    buildLinkedAnnotatedString(message.body, linkColor),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = rgb(palette.foreground),
-                )
+                if (showBodyText || !hasMedia) {
+                    Text(
+                        buildLinkedAnnotatedString(message.body, linkColor),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = rgb(palette.foreground),
+                    )
+                }
+                if (hasMedia) {
+                    if (showBodyText) Spacer(Modifier.height(6.dp))
+                    MessageMediaContent(
+                        message = message,
+                        mediaStates = mediaStates,
+                        playback = voicePlayback,
+                        transcript = transcript,
+                        transcriptExpanded = transcriptExpanded,
+                        transcribing = transcribing,
+                        outgoing = false,
+                        onOpenLightbox = onOpenLightbox,
+                        onRetryMedia = onRetryMedia,
+                        onOpenDocument = onOpenDocument,
+                        onPlayVoice = onPlayVoice,
+                        onSeekVoice = onSeekVoice,
+                        onCycleVoiceSpeed = onCycleVoiceSpeed,
+                        onTranscribeVoice = onTranscribeVoice,
+                        onToggleTranscript = onToggleTranscript,
+                        onCopyTranscript = onCopyTranscript,
+                    )
+                }
             }
             if (message.readStatus == MessageReadStatus.Failed) {
                 Spacer(Modifier.height(4.dp))
@@ -853,6 +1098,16 @@ internal fun workspaceSubtitle(chat: ChatItem, accountLabel: String): String {
         chat.provider == ProviderKind.WhatsApp -> "$provider · ${chat.accountId.replaceFirstChar { it.uppercase() }}"
         else -> provider
     }
+}
+
+private fun isMediaPlaceholder(mediaKind: String?, body: String): Boolean {
+    val trimmed = body.trim()
+    if (trimmed.isEmpty()) return true
+    val kind = mediaKind?.trim()?.lowercase() ?: return false
+    if (trimmed.equals("Sent $kind", ignoreCase = true) || trimmed.equals("[$kind]", ignoreCase = true)) {
+        return true
+    }
+    return kind == "voice" && (trimmed.equals("Sent audio", ignoreCase = true) || trimmed.equals("[Audio]", ignoreCase = true))
 }
 
 private fun buildTimelineEntries(

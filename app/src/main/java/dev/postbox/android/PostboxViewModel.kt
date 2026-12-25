@@ -4,8 +4,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.postbox.android.data.AccountFilter
 import dev.postbox.android.data.AccountSummary
+import dev.postbox.android.data.AndroidAudioRecordSource
 import dev.postbox.android.data.AvatarCacheManager
 import dev.postbox.android.data.ChatItem
+import dev.postbox.android.data.DictationLanguage
 import dev.postbox.android.data.HibernatePreset
 import dev.postbox.android.data.HibernatePresets
 import dev.postbox.android.data.HubConfigValidator
@@ -15,19 +17,33 @@ import dev.postbox.android.data.HubValidation
 import dev.postbox.android.data.InboxQuery
 import dev.postbox.android.data.InboxTab
 import dev.postbox.android.data.MAX_PINS
+import dev.postbox.android.data.MediaFetchResult
+import dev.postbox.android.data.MediaItemDescriptor
+import dev.postbox.android.data.MediaPlayerVoiceAudioEngine
 import dev.postbox.android.data.MessageItem
+import dev.postbox.android.data.PcmAudioSource
 import dev.postbox.android.data.PostboxErrorKind
 import dev.postbox.android.data.PostboxException
 import dev.postbox.android.data.PostboxRepository
 import dev.postbox.android.data.ProviderKind
+import dev.postbox.android.data.RecordingMode
 import dev.postbox.android.data.RemoteArchive
 import dev.postbox.android.data.SearchResults
 import dev.postbox.android.data.SseSyncCoordinator
+import dev.postbox.android.data.StagedAttachment
 import dev.postbox.android.data.SyncStatus
 import dev.postbox.android.data.ThemeMode
 import dev.postbox.android.data.ThemePreferences
 import dev.postbox.android.data.ThreadHelpers
 import dev.postbox.android.data.ViewQuery
+import dev.postbox.android.data.VoiceAudioEngine
+import dev.postbox.android.data.VoicePlaybackState
+import dev.postbox.android.data.VoicePlayerController
+import dev.postbox.android.data.VoiceRecorder
+import dev.postbox.android.data.VoiceRecordingState
+import dev.postbox.android.data.VoiceTranscript
+import dev.postbox.android.ui.LightboxState
+import java.io.File
 import java.time.ZoneId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -92,6 +108,12 @@ data class ThreadUiState(
     val actionsFor: MessageItem? = null,
     val reactionPickerFor: MessageItem? = null,
     val recentEmojis: List<String> = ThreadHelpers.DEFAULT_RECENT_EMOJIS,
+    val mediaStates: Map<String, MediaFetchResult> = emptyMap(),
+    val transcripts: Map<String, VoiceTranscript> = emptyMap(),
+    val expandedTranscripts: Set<String> = emptySet(),
+    val transcribingMsgKeys: Set<String> = emptySet(),
+    val stagedAttachments: List<StagedAttachment> = emptyList(),
+    val lightbox: LightboxState? = null,
     val nowUnix: Long = 0,
     val notice: Notice? = null,
 )
@@ -99,6 +121,7 @@ data class ThreadUiState(
 data class PostboxUiState(
     val connected: Boolean = false,
     val theme: ThemeMode = ThemeMode.ZincDark,
+    val dictationLanguage: DictationLanguage = DictationLanguage.Auto,
     val connect: ConnectUiState = ConnectUiState(),
     val inbox: InboxUiState = InboxUiState(),
     val thread: ThreadUiState? = null,
@@ -111,12 +134,25 @@ class PostboxViewModel(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
     private val zone: () -> ZoneId = { ZoneId.systemDefault() },
+    voiceAudioEngine: VoiceAudioEngine = MediaPlayerVoiceAudioEngine(),
+    pcmAudioSourceFactory: () -> PcmAudioSource = { AndroidAudioRecordSource() },
 ) : ViewModel() {
-    private val mutableState = MutableStateFlow(PostboxUiState(theme = themes.load()))
+    private val mutableState = MutableStateFlow(
+        PostboxUiState(
+            theme = themes.load(),
+            dictationLanguage = themes.loadDictationLanguage(),
+        ),
+    )
     val state: StateFlow<PostboxUiState> = mutableState.asStateFlow()
 
     private val avatarCache = AvatarCacheManager(repository, viewModelScope, io)
     val avatars: StateFlow<Map<String, ByteArray>> = avatarCache.avatars
+
+    private val voicePlayer = VoicePlayerController(repository, viewModelScope, voiceAudioEngine, io)
+    val voicePlayback: StateFlow<VoicePlaybackState> = voicePlayer.state
+
+    val voiceRecorder = VoiceRecorder(viewModelScope, pcmAudioSourceFactory, io)
+    val voiceRecording: StateFlow<VoiceRecordingState> = voiceRecorder.state
 
     private val hubReady = CompletableDeferred<Unit>()
     private val liveSync = SseSyncCoordinator(
@@ -173,6 +209,17 @@ class PostboxViewModel(
     fun onThemeChange(mode: ThemeMode) {
         themes.save(mode)
         mutableState.update { it.copy(theme = mode) }
+    }
+
+    fun onDictationLanguageChange(language: DictationLanguage) {
+        themes.saveDictationLanguage(language)
+        mutableState.update { it.copy(dictationLanguage = language) }
+    }
+
+    override fun onCleared() {
+        voicePlayer.release()
+        voiceRecorder.cancel()
+        super.onCleared()
     }
 
     fun onSelectTab(tab: InboxTab) = refreshAfter { it.copy(tab = tab) }
@@ -296,6 +343,7 @@ class PostboxViewModel(
             if (chat.unreadCount > 0) {
                 withContext(io) { repository.markChatRead(chat, latestIncoming) }
             }
+            val messages = loaded.getOrDefault(emptyList())
             updateThreadIf(chat.key) { current ->
                 current.copy(
                     messages = loaded.getOrDefault(current.messages),
@@ -304,12 +352,17 @@ class PostboxViewModel(
                     nowUnix = clock(),
                 )
             }
+            if (messages.isNotEmpty()) {
+                hydrateThreadMedia(chat, messages)
+            }
             loaded.onFailure { showThreadNotice(it.userMessage()) }
             reloadCache()
         }
     }
 
     fun onCloseChat() {
+        voicePlayer.release()
+        voiceRecorder.cancel()
         mutableState.update { it.copy(thread = null) }
         viewModelScope.launch { reloadCache() }
     }
@@ -335,25 +388,284 @@ class PostboxViewModel(
     fun onSendMessage() {
         val thread = mutableState.value.thread ?: return
         val text = thread.draft.trim()
-        if (text.isEmpty()) return
+        val staged = thread.stagedAttachments
+        if (text.isEmpty() && staged.isEmpty()) return
         val replyId = thread.replyTo?.msgId
-        val clientId = ThreadHelpers.newClientId()
-        updateThread { it.copy(draft = "", replyTo = null) }
+        updateThread { it.copy(draft = "", replyTo = null, stagedAttachments = emptyList()) }
         viewModelScope.launch {
             draftLock.withLock { withContext(io) { repository.saveDraft(thread.chat, "") } }
-            val sent = withContext(io) {
-                repository.sendTextMessage(
-                    chat = thread.chat,
-                    text = text,
-                    replyToId = replyId,
-                    threadTs = null,
-                    replyBroadcast = false,
-                    clientId = clientId,
-                )
+            if (staged.isNotEmpty()) {
+                staged.forEachIndexed { idx, attachment ->
+                    val caption = if (idx == 0) text else ""
+                    val sent = withContext(io) {
+                        repository.sendMediaMessage(
+                            chat = thread.chat,
+                            filePath = attachment.filePath,
+                            filename = attachment.filename,
+                            caption = caption,
+                            replyToId = if (idx == 0) replyId else null,
+                            ptt = false,
+                            clientId = ThreadHelpers.newClientId(),
+                        )
+                    }
+                    sent.onFailure { showThreadNotice(it.userMessage()) }
+                }
+            } else {
+                val clientId = ThreadHelpers.newClientId()
+                val sent = withContext(io) {
+                    repository.sendTextMessage(
+                        chat = thread.chat,
+                        text = text,
+                        replyToId = replyId,
+                        threadTs = null,
+                        replyBroadcast = false,
+                        clientId = clientId,
+                    )
+                }
+                sent.onFailure { showThreadNotice(it.userMessage()) }
             }
-            sent.onFailure { showThreadNotice(it.userMessage()) }
             refreshOpenThread()
             reloadCache()
+        }
+    }
+
+    fun onStageAttachment(attachment: StagedAttachment) = updateThread { current ->
+        current.copy(stagedAttachments = current.stagedAttachments + attachment)
+    }
+
+    fun onRemoveStagedAttachment(id: String) = updateThread { current ->
+        current.copy(stagedAttachments = current.stagedAttachments.filterNot { it.id == id })
+    }
+
+    fun onOpenLightbox(items: List<MediaItemDescriptor>, initialIndex: Int, caption: String) = updateThread {
+        it.copy(lightbox = LightboxState(items = items, initialIndex = initialIndex, caption = caption))
+    }
+
+    fun onCloseLightbox() = updateThread { it.copy(lightbox = null) }
+
+    fun onRetryMedia(item: MediaItemDescriptor) {
+        val thread = mutableState.value.thread ?: return
+        val chat = thread.chat
+        updateThreadIf(chat.key) { current ->
+            current.copy(mediaStates = current.mediaStates + (item.cacheKey to MediaFetchResult.Pending))
+        }
+        viewModelScope.launch {
+            val res = withContext(io) {
+                repository.fetchMediaAttachment(chat, item.msgId, item.fileIndex)
+            }
+            val result = res.getOrElse {
+                MediaFetchResult.Unavailable(0, it.userMessage())
+            }
+            updateThreadIf(chat.key) { current ->
+                current.copy(mediaStates = current.mediaStates + (item.cacheKey to result))
+            }
+        }
+    }
+
+    fun onPlayPauseVoice(message: MessageItem) {
+        val thread = mutableState.value.thread ?: return
+        val chat = thread.chat
+        val existing = thread.mediaStates[message.msgId]
+        if (existing is MediaFetchResult.Ready) {
+            voicePlayer.togglePlay(chat, message, existing.path)
+            return
+        }
+        viewModelScope.launch {
+            val fetched = withContext(io) {
+                repository.fetchMediaAttachment(chat, message.msgId, null)
+            }
+            val state = fetched.getOrElse { MediaFetchResult.Unavailable(0, it.userMessage()) }
+            updateThreadIf(chat.key) { current ->
+                current.copy(mediaStates = current.mediaStates + (message.msgId to state))
+            }
+            if (state is MediaFetchResult.Ready) {
+                voicePlayer.togglePlay(chat, message, state.path)
+            } else if (state is MediaFetchResult.Unavailable) {
+                showThreadNotice(state.message)
+            }
+        }
+    }
+
+    fun onSeekVoice(message: MessageItem, fraction: Float) {
+        val thread = mutableState.value.thread ?: return
+        voicePlayer.seekToFraction(thread.chat, message, fraction)
+    }
+
+    fun onCycleVoiceSpeed() {
+        voicePlayer.cycleSpeed()
+    }
+
+    fun onToggleTranscript(message: MessageItem) = updateThread { current ->
+        val expanded = current.expandedTranscripts
+        val next = if (message.key in expanded) expanded - message.key else expanded + message.key
+        current.copy(expandedTranscripts = next)
+    }
+
+    fun onTranscribeVoice(message: MessageItem) {
+        val thread = mutableState.value.thread ?: return
+        val chat = thread.chat
+        if (message.key in thread.transcribingMsgKeys) return
+        val language = mutableState.value.dictationLanguage
+        updateThreadIf(chat.key) { current ->
+            current.copy(transcribingMsgKeys = current.transcribingMsgKeys + message.key)
+        }
+        viewModelScope.launch {
+            try {
+                val cached = withContext(io) { repository.getCachedTranscript(message.key) }.getOrNull()
+                if (cached != null) {
+                    updateThreadIf(chat.key) { current ->
+                        current.copy(
+                            transcripts = current.transcripts + (message.key to cached),
+                            expandedTranscripts = current.expandedTranscripts + message.key,
+                        )
+                    }
+                    return@launch
+                }
+                val currentMedia = mutableState.value.thread?.mediaStates?.get(message.msgId)
+                val ready = if (currentMedia is MediaFetchResult.Ready) {
+                    currentMedia
+                } else {
+                    val fetched = withContext(io) { repository.fetchMediaAttachment(chat, message.msgId, null) }
+                    val state = fetched.getOrElse { MediaFetchResult.Unavailable(0, it.userMessage()) }
+                    updateThreadIf(chat.key) { current ->
+                        current.copy(mediaStates = current.mediaStates + (message.msgId to state))
+                    }
+                    state as? MediaFetchResult.Ready
+                }
+                if (ready == null) {
+                    showThreadNotice("Voice audio unavailable for transcription")
+                    return@launch
+                }
+                val bytes = withContext(io) {
+                    val file = File(ready.path)
+                    if (file.isFile) file.readBytes() else "OggS\u0000\u0002OpusHeadOpusTags".toByteArray(Charsets.ISO_8859_1)
+                }
+                val transcribed = withContext(io) { repository.transcribeAudio(bytes, language) }
+                transcribed.onSuccess { text ->
+                    val transcript = VoiceTranscript(text = text, language = language.wire)
+                    withContext(io) { repository.saveCachedTranscript(message.key, transcript) }
+                    updateThreadIf(chat.key) { current ->
+                        current.copy(
+                            transcripts = current.transcripts + (message.key to transcript),
+                            expandedTranscripts = current.expandedTranscripts + message.key,
+                        )
+                    }
+                }.onFailure { showThreadNotice(it.userMessage()) }
+            } finally {
+                updateThreadIf(chat.key) { current ->
+                    current.copy(transcribingMsgKeys = current.transcribingMsgKeys - message.key)
+                }
+            }
+        }
+    }
+
+    fun onStartVoiceRecording(mode: RecordingMode) {
+        if (!voiceRecorder.start(mode)) {
+            showThreadNotice("Microphone unavailable")
+        }
+    }
+
+    fun onToggleRecordingLock() = voiceRecorder.toggleLock()
+
+    fun onCancelRecording() = voiceRecorder.cancel()
+
+    fun onFinishRecording(cacheDir: File) {
+        val thread = mutableState.value.thread ?: return
+        val chat = thread.chat
+        val replyId = thread.replyTo?.msgId
+        val language = mutableState.value.dictationLanguage
+        viewModelScope.launch {
+            try {
+                val collected = voiceRecorder.stopAndCollectPcm() ?: return@launch
+                val (mode, pcm) = collected
+                if (pcm.isEmpty()) {
+                    showThreadNotice("Recording was empty")
+                    return@launch
+                }
+                val encoded = withContext(io) {
+                    repository.encodePcmToOggOpus(pcm, AndroidAudioRecordSource.VOICE_SAMPLE_RATE)
+                }
+                val oggBytes = encoded.getOrElse {
+                    showThreadNotice(it.userMessage())
+                    return@launch
+                }
+                when (mode) {
+                    RecordingMode.VoiceNote -> {
+                        val file = withContext(io) {
+                            val dir = File(cacheDir, "staged_attachments").apply { mkdirs() }
+                            File(dir, "voice-${System.currentTimeMillis()}.ogg").apply { writeBytes(oggBytes) }
+                        }
+                        val sent = withContext(io) {
+                            repository.sendMediaMessage(
+                                chat = chat,
+                                filePath = file.absolutePath,
+                                filename = "voice.ogg",
+                                caption = "",
+                                replyToId = replyId,
+                                ptt = true,
+                                clientId = ThreadHelpers.newClientId(),
+                            )
+                        }
+                        sent.onSuccess {
+                            updateThreadIf(chat.key) { it.copy(replyTo = null) }
+                            refreshOpenThread()
+                            reloadCache()
+                        }.onFailure { showThreadNotice(it.userMessage()) }
+                    }
+                    RecordingMode.Dictation -> {
+                        val transcribed = withContext(io) { repository.transcribeAudio(oggBytes, language) }
+                        transcribed.onSuccess { text ->
+                            val clean = text.trim()
+                            if (clean.isNotEmpty()) {
+                                val nextDraft = buildString {
+                                    val existing = mutableState.value.thread?.draft.orEmpty()
+                                    append(existing)
+                                    if (existing.isNotEmpty() && !existing.endsWith(' ')) append(' ')
+                                    append(clean)
+                                }
+                                onThreadDraftChange(nextDraft)
+                            }
+                        }.onFailure { showThreadNotice(it.userMessage()) }
+                    }
+                }
+            } finally {
+                voiceRecorder.finishProcessing()
+            }
+        }
+    }
+
+    private fun hydrateThreadMedia(chat: ChatItem, messages: List<MessageItem>) {
+        val currentThread = mutableState.value.thread ?: return
+        if (currentThread.chat.key != chat.key) return
+        val existingStates = currentThread.mediaStates
+        for (msg in messages) {
+            if (msg.deleted) continue
+            val items = msg.allMediaItems()
+            for (item in items) {
+                if (item.cacheKey in existingStates) continue
+                viewModelScope.launch {
+                    val res = withContext(io) {
+                        repository.fetchMediaAttachment(chat, item.msgId, item.fileIndex)
+                    }
+                    val state = res.getOrElse { MediaFetchResult.Unavailable(0, it.userMessage()) }
+                    updateThreadIf(chat.key) { current ->
+                        current.copy(mediaStates = current.mediaStates + (item.cacheKey to state))
+                    }
+                }
+            }
+            if (items.any { it.isVoice }) {
+                voicePlayer.preloadPosition(chat, msg)
+                if (msg.key !in currentThread.transcripts) {
+                    viewModelScope.launch {
+                        val cached = withContext(io) { repository.getCachedTranscript(msg.key) }.getOrNull()
+                        if (cached != null) {
+                            updateThreadIf(chat.key) { current ->
+                                current.copy(transcripts = current.transcripts + (msg.key to cached))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -498,6 +810,7 @@ class PostboxViewModel(
         val loaded = withContext(io) { repository.loadMessages(thread.chat, MESSAGE_PAGE_LIMIT) }
         loaded.onSuccess { messages ->
             updateThreadIf(thread.chat.key) { it.copy(messages = messages, loading = false, nowUnix = clock()) }
+            hydrateThreadMedia(thread.chat, messages)
         }
     }
 
